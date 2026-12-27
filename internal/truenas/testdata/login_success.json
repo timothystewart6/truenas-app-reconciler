@@ -1,0 +1,5 @@
+{
+  "response_type": "SUCCESS",
+  "user_info": {"username": "reconciler", "email_localpart": "reconciler", "groups": []},
+  "authenticator": "mock-authenticator"
+}

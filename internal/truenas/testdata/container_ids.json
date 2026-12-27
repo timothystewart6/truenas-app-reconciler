@@ -1,0 +1,4 @@
+{
+  "abc123": {"id": "abc123", "service_name": "web", "image": "nginx:alpine", "state": "running"},
+  "def456": {"id": "def456", "service_name": "worker", "image": "busybox", "state": "exited"}
+}

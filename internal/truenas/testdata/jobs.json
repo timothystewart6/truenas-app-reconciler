@@ -1,0 +1,5 @@
+[
+  {"id": 101, "state": "SUCCESS", "progress": {"percent": 100.0, "description": "Done"}},
+  {"id": 102, "state": "FAILED", "progress": {"percent": 40.0, "description": "deploying"}, "error": "compose up failed"},
+  {"id": 103, "state": "RUNNING", "progress": {"percent": 10.0, "description": "pulling"}}
+]

@@ -1,0 +1,245 @@
+# TrueNAS middleware API contract (TAR-1)
+
+Target: TrueNAS SCALE 25.10 (Goldeye). Source-verified against pinned upstream
+tags TS-25.10.10 in `truenas/middleware` and `truenas/webui`, plus
+`tns-project/api_client` commit 7c60e7b. Nothing in this document has been run
+against a live system yet; items marked LIVE-VERIFY need a disposable target
+and an approved identity. Full sanitized evidence with source links lives in
+the private Kaneo TAR-1 task.
+
+## Endpoint and protocol
+
+- Connect at `wss://<host>/api/current`, or pin `wss://<host>/api/v25.10.5`
+  for deterministic behavior. `GET /api/versions` is unauthenticated.
+- The legacy `wss://<host>/websocket` protocol with a `{"msg":"connect"}`
+  handshake is 24.10 and earlier only. This client does not implement it and
+  provides no fallback transport.
+- There is no per-message version field. The API version is chosen by the URL
+  path (`/api/<version>`) or the `/api/current` alias.
+- Wire format is JSON-RPC 2.0 over WebSocket with no handshake and no auth
+  message:
+
+  ```json
+  {"jsonrpc":"2.0","id":1,"method":"system.version","params":[]}
+  ```
+
+  Success: `{"jsonrpc":"2.0","id":1,"result":"TrueNAS-25.10.1"}`
+  Error: `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"...","data":{...}}}`
+
+- Server notifications (`collection_update`, `notify_unsubscribed`) carry no
+  id and are ignored by this client.
+- Message limits (utils/limits.py): unauthenticated WebSocket messages are
+  capped at 8 KiB (connection closed with INVALID_TEXT), authenticated at
+  64 KiB. The 2 MiB file-transfer cap applies only to whitelisted methods
+  classified as file transfer (`filesystem.file_receive`,
+  `failover.datastore.sql`, `failover.jobs_copy.receive_job`);
+  `filesystem.file_receive` is private and not callable by clients. It is not
+  an HTTP upload limit. `POST /_upload` runs behind nginx with
+  `client_max_body_size 0`, so the middleware job handles size.
+- Method concurrency semaphore is 10/20; exceeding it yields -32000.
+  Unauthenticated connections are rate-limited.
+
+## Authentication
+
+- After connecting, the first call is `auth.login_ex`, discriminated by
+  mechanism:
+
+  ```json
+  {"jsonrpc":"2.0","id":1,"method":"auth.login_ex","params":[{"mechanism":"API_KEY_PLAIN","username":"reconciler","api_key":"<key>","login_options":{"user_info":true}}]}
+  ```
+
+  Mechanisms: `API_KEY_PLAIN` {username, api_key, login_options},
+  `PASSWORD_PLAIN`, `TOKEN_PLAIN`.
+- The result is discriminated by `response_type`: `SUCCESS` (carries
+  `user_info` and `authenticator`), `AUTH_ERR`, `EXPIRED`, `OTP_REQUIRED`,
+  `REDIRECT`. This client supports `API_KEY_PLAIN` only and maps `AUTH_ERR`
+  to `ErrUnauthorized`.
+- HTTP endpoints accept `Authorization: Bearer <api_key>`. Token, Basic, and
+  `?auth_token=` query parameters are also supported upstream.
+- API keys are persistent, user-bound, inherit roles, and authorization is
+  always enforced regardless of key. An invalid API key is not a JSON-RPC
+  error: `auth.login_ex` returns an `AUTH_ERR` result and the middleware
+  writes an audit entry plus a lockout delay.
+- File IO URLs returned by `core.download` carry a short-lived session token.
+
+## Split identity model (least privilege)
+
+`filesystem.put` and `filesystem.get` both require FULL_ADMIN, and there is
+no client-callable scoped write or download method in 25.10
+(`filesystem.file_receive` is private). `core.download` is declared
+`authorization_required=False`, but the underlying `filesystem.get` job still
+enforces FULL_ADMIN.
+
+The client therefore models two identities:
+
+- `Config.App`: scoped identity with APPS_READ/APPS_WRITE for app operations.
+- `Config.Transfer`: FULL_ADMIN identity for file write and readback. When
+  empty it falls back to the app identity, which only works if that identity
+  is FULL_ADMIN.
+
+Do not bake FULL_ADMIN into the reconciler's primary identity. Other relevant
+privileges: `filesystem.mkdir` needs FILESYSTEM_DATA_WRITE; metadata-only
+`filesystem.listdir`, `filesystem.stat`, `filesystem.statfs` need
+FILESYSTEM_ATTRS_READ; status-only accounts can use READONLY_ADMIN; catalog
+listing needs CATALOG_READ.
+
+## App lifecycle (APPS_WRITE unless noted)
+
+- `app.create` returns an integer job id under the default legacy_jobs=true
+  connection behavior:
+
+  ```json
+  {"jsonrpc":"2.0","id":1,"method":"app.create","params":[{"custom_app":true,"app_name":"reconciler-test","custom_compose_config_string":"services:\n  web:\n    image: nginx:alpine\n","train":"stable","version":"latest"}]}
+  ```
+
+  `custom_compose_config` (structured dict) and
+  `custom_compose_config_string` (YAML string) are mutually exclusive.
+  `app_name` must match `^[a-z]([-a-z0-9]*[a-z0-9])?$`, max 40 chars. `train`
+  defaults to `stable`, `version` defaults to `latest`.
+- `app.update` takes `[app_name, {update:{custom_compose_config_string:"..."}}]`.
+  Source-verified in `plugins/apps/crud.py` `do_update`: the payload is
+  validated, the config rewritten, `app.query` CHANGED emitted, then
+  `docker compose up --force-recreate --remove-orphans` runs unless the app
+  is STOPPED. Update on a running app is effectively a redeploy.
+- `app.redeploy [app_name]` re-renders the stored config and runs the same
+  compose up. It takes the string app name, not a job id, and does not accept
+  a new config; config changes go through `app.update`.
+- `app.stop` and `app.start` take `[app_name]` and return jobs. stop is
+  compose down, start is compose up --force-recreate.
+- `app.delete` exists upstream but is deliberately not exposed by this
+  client: the reconciler never prunes apps.
+- Read side under APPS_READ: `app.query` (filterable; this client queries
+  unfiltered and matches client-side until the filter syntax is verified),
+  `app.config [app_name]` returning the full config dict, and
+  `app.container_ids [app_name, {alive_only:...}]`.
+- Catalog listing is `app.available` and `app.latest` (CATALOG_READ), which
+  replace the old `available_apps`.
+
+### App and container state
+
+- AppEntry states: CRASHED, DEPLOYING, RUNNING, STOPPED, STOPPING.
+- `app.query` entries carry `active_workloads[].container_details` with
+  per-container {id, service_name, image, state, ...}; container states are
+  crashed, created, exited, running, starting.
+- `app.container_ids` returns a dict keyed by Docker container ID with
+  {id, service_name, image, state}. The `alive_only` option defaults to true,
+  so only RUNNING containers come back by default. Pass `{alive_only: false}`
+  for drift detection to also see crashed, created, exited, and starting
+  containers. Identity is the Docker container ID string, not the app name.
+- Change events: `app.query` emits ADDED, CHANGED, REMOVED. Subscribe with
+  `core.subscribe [event]` or consume `collection_update` notifications.
+- The `docker.*` namespace in 25.10 has no raw container API; `docker.status`
+  returns {description, status}. Per-container health is not exposed via the
+  API. TAR-3 health semantics need an API-based mechanism or an operator
+  decision. An SSH-based health helper is excluded for this campaign.
+
+### External compose includes (LIVE-VERIFY)
+
+- The team home-ops pattern creates the app with a config that includes an
+  external dataset file, e.g. `custom_compose_config
+  {"include":["<abs dataset path>"],"services":{}}`.
+- Source-verified chain: the config is stored, rendered via yaml dump to
+  `docker-compose.yaml` under the installed app directory, and re-parsed by
+  docker compose on every up and redeploy. Since compose_action runs a fresh
+  `docker compose up` each time, the include file should be re-read on
+  redeploy. This is inference from source and engine semantics, not yet
+  observed live.
+- `app.redeploy` does not accept a new config and does not read arbitrary
+  dataset files as the app config.
+
+## Jobs
+
+- The default connection has legacy_jobs=true, so create/update/delete/
+  redeploy/stop/start return an integer job id. `core.set_options
+  {legacy_jobs:false}` opts out and makes these methods return results
+  directly.
+- Poll with `core.get_jobs [[["id","=",<job_id>]]]`. States: WAITING,
+  RUNNING, SUCCESS, FAILED, ABORTED. `progress` is {percent, description,
+  extra}. Failures carry `error` and `exc_info`. Non-FULL_ADMIN callers only
+  see their own jobs.
+- `core.job_wait [job_id]` blocks until completion and raises on failure.
+  `core.job_abort [job_id]` aborts. `core.bulk [method, params_list,
+  description]` runs sequentially and returns per-item results while the
+  wrapping job is always SUCCESS.
+- Client semantics: `WaitJob` returns `*APIError` on server-side failure and
+  `ctx.Err()` when the caller's context expires; the job keeps running on the
+  server in that case and `Abort` stops it.
+
+## File transfer
+
+- Write: `POST https://<host>/_upload` multipart/form-data with at most 5
+  parts. Part 1 is named `data` and contains JSON
+  `{"method":"filesystem.put","params":["/path/to/file",{"mode":420}]}`.
+  Part 2 is named `file` and contains raw bytes. Auth is
+  `Authorization: Bearer <key>`. Response is `{"job_id":<n>}`.
+  `filesystem.put` requires FULL_ADMIN and creates parent directories. No
+  checksum travels on the wire; compute sha256 client-side and verify by
+  reading the file back if integrity matters.
+- Read: `core.download ["filesystem.get",["/path"],"<filename>",false]`
+  returns `[job_id, "/_download/<id>?auth_token=<tok>"]` with a single-use
+  token. Fetch the URL after the job completes.
+- Missing files: the underlying job raises; this client maps TRUENAS_CALL_ERROR
+  payloads naming ENOENT to `ErrNotFound`. The ENOENT mapping is
+  source-informed and pending live verification (LIVE-VERIFY).
+- `ReadFile` is the supported content-comparison path for callers that must
+  detect same-size changes; stat alone is not sufficient.
+- There is no client-callable scoped write path. Use the transfer identity.
+
+## Error codes
+
+| Code | Meaning |
+| --- | --- |
+| -32700 | INVALID_JSON |
+| -32600 | INVALID_REQUEST |
+| -32601 | METHOD_NOT_FOUND |
+| -32602 | INVALID_PARAMS (ValidationErrors arrive as EINVAL with extra details) |
+| -32603 | INTERNAL |
+| -32000 | TOO_MANY (method concurrency semaphore) |
+| -32001 | TRUENAS_CALL_ERROR, data {error, errname, reason, trace, extra} |
+
+ENOTAUTHENTICATED means auth is required; EACCES means the session expired.
+Both map to `ErrUnauthorized`. ENOENT maps to `ErrNotFound` (LIVE-VERIFY).
+
+## Client surface
+
+Package `internal/truenas`:
+
+- `New(Config) (*Client, error)`, `Client.Close()`
+- `Version(ctx) (string, error)`, `Ping(ctx) (string, error)`
+- `Apps(ctx)`, `FindAppByName(ctx, name)`, `AppConfig(ctx, name)`,
+  `ContainerIDs(ctx, name, aliveOnly)`, `Containers(ctx, name)`
+- `CreateApp(ctx, CreateAppRequest)`, `UpdateApp(ctx, name, yaml)`,
+  `RedeployApp(ctx, name)`, `StartApp(ctx, name)`, `StopApp(ctx, name)`
+- `Job(ctx, handle)`, `WaitJob(ctx, handle)`, `Abort(ctx, handle)`
+- `WriteFile(ctx, path, reader)`, `ReadFile(ctx, path)`
+
+Credentials are injected by the caller, never logged. TLS verification is on
+by default for both HTTPS and WSS; `Config.TLSConfig` applies to both. One
+WebSocket session per identity is created lazily and closed with `Close`.
+
+## Verification status
+
+- Unit tests in `internal/truenas` exercise the contract with an httptest
+  WebSocket mock server and JSON fixtures in `testdata/`: login SUCCESS and
+  AUTH_ERR, version, app query/find, container_ids with alive_only, create
+  payload shape and mutual exclusion, update/redeploy string-name identity,
+  job wait failure vs context cancellation vs abort, multipart upload with
+  transfer identity, download read flow, error mapping, concurrent call
+  correlation, and close semantics.
+- No live system actions have been performed. Live verification against a
+  disposable SCALE 25.10 target is pending an approved target and a fresh
+  scoped plus transfer identity.
+
+## Open items (LIVE-VERIFY)
+
+1. Whether redeploy or update actually re-reads external include files
+   (expected yes from compose semantics).
+2. Whether `app.update` on a STOPPED app leaves the config changed without
+   redeploying (expected from trigger_compose logic).
+3. Exact job payload shape and timing under legacy_jobs=true.
+4. Upload behavior under real middleware job size handling.
+5. ENOENT errname mapping for missing files.
+6. Whether a scoped account can write files through any supported non-
+   FULL_ADMIN path (source review says no).
+7. Exact AppEntry field names from `app.query` (the client maps the app
+   identity to `name`); fixtures assume the source-informed shape.
