@@ -13,17 +13,44 @@ import (
 	"github.com/coder/websocket"
 )
 
+// mockJob is one job entry in the mock's job table.
+type mockJob struct {
+	state  string
+	errMsg string
+}
+
+// callRecord ties a method call to the identity that logged in on its
+// connection, so tests can assert session ownership.
+type callRecord struct {
+	user   string
+	method string
+}
+
 // mockServer is an httptest server that speaks the verified SCALE 25.10
-// JSON-RPC WebSocket contract plus the HTTPS file transfer endpoints. It is
-// driven by fixture files in testdata/.
+// JSON-RPC WebSocket contract plus the HTTPS file transfer endpoints. It
+// reproduces the behaviors that matter for the contract:
+//
+//   - core.job_wait under legacy_jobs=true returns a wrapper job id instead
+//     of waiting, so a correct client must poll core.get_jobs instead.
+//   - core.get_jobs answers from a mutable job table keyed by id.
+//   - each connection remembers the identity that logged in, and calls are
+//     recorded per identity.
+//   - /api/current and the pinned /api/v25.10.5 route are both served.
 type mockServer struct {
 	*httptest.Server
 
 	mu           sync.Mutex
 	uploads      []uploadRecord
 	downloadHits int
-	jobWaitErr   *rpcError // when set, core.job_wait returns this error
-	jobWaitGate  chan struct{}
+	calls        []callRecord
+	paths        []string
+	jobs         map[int]mockJob
+	nextWrapper  int
+
+	jobWaitErr   *rpcError
+	blockMethod  string        // when set, this method blocks until blockRelease
+	blockSeen    chan struct{} // closed when the blocked method arrives
+	blockRelease chan struct{} // closed by the test to unblock
 
 	dispatchFn func(req *rpcRequest) (*rpcResponse, bool)
 
@@ -40,9 +67,13 @@ type uploadRecord struct {
 func newMockServer(t *testing.T) *mockServer {
 	t.Helper()
 	m := &mockServer{
-		fixtures: map[string]json.RawMessage{},
+		jobs:         map[int]mockJob{},
+		nextWrapper:  900,
+		fixtures:     map[string]json.RawMessage{},
+		blockSeen:    make(chan struct{}),
+		blockRelease: make(chan struct{}),
 	}
-	for _, name := range []string{"login_success.json", "app_query.json", "container_ids.json", "jobs.json", "download_result.json"} {
+	for _, name := range []string{"login_success.json", "app_query.json", "container_ids.json", "download_result.json"} {
 		data, err := os.ReadFile("testdata/" + name)
 		if err != nil {
 			t.Fatalf("read fixture %s: %v", name, err)
@@ -51,7 +82,7 @@ func newMockServer(t *testing.T) *mockServer {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/current", m.handleWS)
-	mux.HandleFunc("/api/25.10.5", m.handleWS)
+	mux.HandleFunc("/api/v25.10.5", m.handleWS)
 	mux.HandleFunc("/_upload", m.handleUpload)
 	mux.HandleFunc("/_download/abc", m.handleDownload)
 	m.Server = httptest.NewServer(mux)
@@ -59,22 +90,60 @@ func newMockServer(t *testing.T) *mockServer {
 	return m
 }
 
-func (m *mockServer) fixture(t *testing.T, name string) json.RawMessage {
-	t.Helper()
-	raw, ok := m.fixtures[name]
-	if !ok {
-		t.Fatalf("missing fixture %s", name)
+// setJob installs or updates a job entry.
+func (m *mockServer) setJob(id int, state, errMsg string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.jobs[id] = mockJob{state: state, errMsg: errMsg}
+}
+
+// callsFor returns the recorded calls made by one identity.
+func (m *mockServer) callsFor(user string) []callRecord {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []callRecord
+	for _, c := range m.calls {
+		if c.user == user {
+			out = append(out, c)
+		}
 	}
-	return raw
+	return out
+}
+
+// jobWaitCalls reports how many core.job_wait calls the server saw.
+func (m *mockServer) jobWaitCalls() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, c := range m.calls {
+		if c.method == "core.job_wait" {
+			n++
+		}
+	}
+	return n
+}
+
+func (m *mockServer) recordCall(user, method string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.calls = append(m.calls, callRecord{user: user, method: method})
+}
+
+func (m *mockServer) recordPath(path string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.paths = append(m.paths, path)
 }
 
 func (m *mockServer) handleWS(w http.ResponseWriter, r *http.Request) {
+	m.recordPath(r.URL.Path)
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.CloseNow()
 
+	user := ""
 	for {
 		_, data, err := conn.Read(context.Background())
 		if err != nil {
@@ -84,6 +153,24 @@ func (m *mockServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(data, &req); err != nil {
 			continue
 		}
+		if req.Method == "auth.login_ex" {
+			var params []map[string]any
+			if err := json.Unmarshal(mustMarshal(req.Params), &params); err == nil && len(params) > 0 {
+				if u, ok := params[0]["username"].(string); ok {
+					user = u
+				}
+			}
+		}
+		m.recordCall(user, req.Method)
+
+		if m.blockMethod != "" && req.Method == m.blockMethod {
+			close(m.blockSeen)
+			<-m.blockRelease
+			// Kill the connection while the call is in flight.
+			conn.CloseNow()
+			return
+		}
+
 		dispatch := m.dispatch
 		if m.dispatchFn != nil {
 			dispatch = m.dispatchFn
@@ -102,6 +189,11 @@ func (m *mockServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func mustMarshal(v any) json.RawMessage {
+	data, _ := json.Marshal(v)
+	return data
+}
+
 func (m *mockServer) dispatch(req *rpcRequest) (*rpcResponse, bool) {
 	switch req.Method {
 	case "auth.login_ex":
@@ -117,25 +209,67 @@ func (m *mockServer) dispatch(req *rpcRequest) (*rpcResponse, bool) {
 	case "app.create", "app.update", "app.redeploy", "app.start", "app.stop":
 		return success(req.ID, json.RawMessage(`101`)), true
 	case "core.get_jobs":
-		return success(req.ID, m.fixtures["jobs.json"]), true
+		return success(req.ID, m.jobsResult(req)), true
 	case "core.job_wait":
+		// Reproduce the legacy_jobs=true behavior verified from upstream:
+		// core.job_wait is itself a @job method and returns a wrapper job
+		// id immediately instead of waiting. A correct client must not rely
+		// on this for completion.
 		m.mu.Lock()
-		jobErr := m.jobWaitErr
-		gate := m.jobWaitGate
+		m.nextWrapper++
+		wrapper := m.nextWrapper
 		m.mu.Unlock()
-		if gate != nil {
-			<-gate // block until the test releases it
-		}
-		if jobErr != nil {
-			return errorResp(req.ID, jobErr), true
-		}
-		return success(req.ID, json.RawMessage(`true`)), true
+		m.setJob(wrapper, "RUNNING", "")
+		return success(req.ID, json.RawMessage(fmtInt(wrapper))), true
 	case "core.job_abort":
-		return success(req.ID, json.RawMessage(`true`)), true
+		// Plain api_method, no @job wrapper, returns null.
+		return success(req.ID, json.RawMessage(`null`)), true
 	case "core.download":
 		return success(req.ID, m.fixtures["download_result.json"]), true
 	}
 	return errorResp(req.ID, &rpcError{Code: errCodeMethodMissing, Message: "method not found: " + req.Method}), true
+}
+
+// jobsResult answers core.get_jobs from the job table, honoring the
+// [["id","=",ID]] filter shape.
+func (m *mockServer) jobsResult(req *rpcRequest) json.RawMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var params []any
+	if err := json.Unmarshal(mustMarshal(req.Params), &params); err != nil || len(params) == 0 {
+		return json.RawMessage(`[]`)
+	}
+	filterList, ok := params[0].([]any)
+	if !ok || len(filterList) == 0 {
+		return json.RawMessage(`[]`)
+	}
+	filter, ok := filterList[0].([]any)
+	if !ok || len(filter) != 3 {
+		return json.RawMessage(`[]`)
+	}
+	wantID, ok := filter[2].(float64)
+	if !ok {
+		return json.RawMessage(`[]`)
+	}
+	job, ok := m.jobs[int(wantID)]
+	if !ok {
+		return json.RawMessage(`[]`)
+	}
+	entry := map[string]any{
+		"id":       int(wantID),
+		"state":    job.state,
+		"progress": map[string]any{"percent": 100.0, "description": "done"},
+	}
+	if job.errMsg != "" {
+		entry["error"] = job.errMsg
+	}
+	data, _ := json.Marshal([]any{entry})
+	return data
+}
+
+func fmtInt(n int) string {
+	b, _ := json.Marshal(n)
+	return string(b)
 }
 
 func success(id int64, result json.RawMessage) *rpcResponse {

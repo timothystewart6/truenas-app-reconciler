@@ -157,13 +157,22 @@ listing needs CATALOG_READ.
   RUNNING, SUCCESS, FAILED, ABORTED. `progress` is {percent, description,
   extra}. Failures carry `error` and `exc_info`. Non-FULL_ADMIN callers only
   see their own jobs.
-- `core.job_wait [job_id]` blocks until completion and raises on failure.
-  `core.job_abort [job_id]` aborts. `core.bulk [method, params_list,
-  description]` runs sequentially and returns per-item results while the
-  wrapping job is always SUCCESS.
-- Client semantics: `WaitJob` returns `*APIError` on server-side failure and
-  `ctx.Err()` when the caller's context expires; the job keeps running on the
-  server in that case and `Abort` stops it.
+- `core.job_wait` is itself a `@job` method under the default
+  legacy_jobs=true connection, so it returns a wrapper job id immediately
+  instead of waiting (source-verified, `api/base/server/method.py`). This
+  client does not use it; `WaitJob` polls `core.get_jobs` on the original job
+  id to a terminal state instead.
+- `core.job_abort [job_id]` is a plain api_method, not a `@job` method, and
+  returns null. Aborting is fire-and-request; job-level access is still
+  enforced server-side. `core.bulk [method, params_list, description]` runs
+  sequentially and returns per-item results while the wrapping job is always
+  SUCCESS.
+- Client semantics: job handles carry their owning session (app or transfer),
+  and `Job`, `WaitJob`, and `Abort` route to that session, so callers never
+  guess the owner and a scoped session never touches another identity's job.
+  `WaitJob` returns a `*JobError` carrying the final job entry on a FAILED or
+  ABORTED terminal state, and `ctx.Err()` when the caller's context expires;
+  the job keeps running on the server in that case and `Abort` stops it.
 
 ## File transfer
 
@@ -178,9 +187,15 @@ listing needs CATALOG_READ.
 - Read: `core.download ["filesystem.get",["/path"],"<filename>",false]`
   returns `[job_id, "/_download/<id>?auth_token=<tok>"]` with a single-use
   token. Fetch the URL after the job completes.
-- Missing files: the underlying job raises; this client maps TRUENAS_CALL_ERROR
-  payloads naming ENOENT to `ErrNotFound`. The ENOENT mapping is
-  source-informed and pending live verification (LIVE-VERIFY).
+- Missing files: `filesystem.get` is `@job(pipes=["output"])` and raises
+  `CallError("{path} is not a file")` in the job; `core.download` returns
+  `[job_id, url]` without waiting, so the failure surfaces only when the job
+  is polled to a terminal state. `CallError` defaults its errno to EFAULT,
+  so this client maps a filesystem.get job error containing "is not a file"
+  to `ErrNotFound` inside `ReadFile`, scoped to that job rather than mapped
+  globally (a blanket EFAULT mapping could also catch permission errors).
+  The only synchronous raise in `core.download` is the EACCES authorization
+  precheck before the job starts.
 - `ReadFile` is the supported content-comparison path for callers that must
   detect same-size changes; stat alone is not sufficient.
 - There is no client-callable scoped write path. Use the transfer identity.
@@ -198,7 +213,9 @@ listing needs CATALOG_READ.
 | -32001 | TRUENAS_CALL_ERROR, data {error, errname, reason, trace, extra} |
 
 ENOTAUTHENTICATED means auth is required; EACCES means the session expired.
-Both map to `ErrUnauthorized`. ENOENT maps to `ErrNotFound` (LIVE-VERIFY).
+Both map to `ErrUnauthorized`. `ErrNotFound` is not mapped from a global
+errname; missing files are detected from the filesystem.get job error in
+`ReadFile`, as described above.
 
 ## Client surface
 
@@ -216,6 +233,10 @@ Package `internal/truenas`:
 Credentials are injected by the caller, never logged. TLS verification is on
 by default for both HTTPS and WSS; `Config.TLSConfig` applies to both. One
 WebSocket session per identity is created lazily and closed with `Close`.
+Each session sets a 128 KiB WebSocket read limit, above the server's 64 KiB
+authenticated message bound, so large responses are not dropped mid-message.
+In-flight calls that fail on transport loss are returned wrapped in
+`ErrConnection` for `errors.Is`.
 
 ## Verification status
 
@@ -223,9 +244,12 @@ WebSocket session per identity is created lazily and closed with `Close`.
   WebSocket mock server and JSON fixtures in `testdata/`: login SUCCESS and
   AUTH_ERR, version, app query/find, container_ids with alive_only, create
   payload shape and mutual exclusion, update/redeploy string-name identity,
-  job wait failure vs context cancellation vs abort, multipart upload with
-  transfer identity, download read flow, error mapping, concurrent call
-  correlation, and close semantics.
+  job polling to terminal state (including reproduction of the legacy
+  core.job_wait wrapper trap, which the client must never call), identity-
+  aware job routing, context cancellation vs abort, multipart upload with
+  transfer identity, download read flow and missing-file mapping, the pinned
+  `/api/v25.10.5` route, in-flight connection failure wrapping, error
+  mapping, concurrent call correlation, and close semantics.
 - No live system actions have been performed. Live verification against a
   disposable SCALE 25.10 target is pending an approved target and a fresh
   scoped plus transfer identity.
@@ -238,8 +262,7 @@ WebSocket session per identity is created lazily and closed with `Close`.
    redeploying (expected from trigger_compose logic).
 3. Exact job payload shape and timing under legacy_jobs=true.
 4. Upload behavior under real middleware job size handling.
-5. ENOENT errname mapping for missing files.
-6. Whether a scoped account can write files through any supported non-
+5. Whether a scoped account can write files through any supported non-
    FULL_ADMIN path (source review says no).
-7. Exact AppEntry field names from `app.query` (the client maps the app
+6. Exact AppEntry field names from `app.query` (the client maps the app
    identity to `name`); fixtures assume the source-informed shape.

@@ -176,7 +176,7 @@ func (c *Client) CreateApp(ctx context.Context, req CreateAppRequest) (JobHandle
 	if err != nil {
 		return JobHandle{}, err
 	}
-	return decodeJobID(raw)
+	return decodeJobHandle(raw, jobOwnerApp)
 }
 
 // UpdateApp updates an app's config via app.update and returns the deploy
@@ -193,7 +193,7 @@ func (c *Client) UpdateApp(ctx context.Context, appName string, composeConfigStr
 	if err != nil {
 		return JobHandle{}, err
 	}
-	return decodeJobID(raw)
+	return decodeJobHandle(raw, jobOwnerApp)
 }
 
 // RedeployApp re-renders the stored config and redeploys the app. It takes
@@ -204,7 +204,7 @@ func (c *Client) RedeployApp(ctx context.Context, appName string) (JobHandle, er
 	if err != nil {
 		return JobHandle{}, err
 	}
-	return decodeJobID(raw)
+	return decodeJobHandle(raw, jobOwnerApp)
 }
 
 // StartApp starts a stopped app and returns the job.
@@ -213,7 +213,7 @@ func (c *Client) StartApp(ctx context.Context, appName string) (JobHandle, error
 	if err != nil {
 		return JobHandle{}, err
 	}
-	return decodeJobID(raw)
+	return decodeJobHandle(raw, jobOwnerApp)
 }
 
 // StopApp stops a running app and returns the job.
@@ -222,5 +222,5 @@ func (c *Client) StopApp(ctx context.Context, appName string) (JobHandle, error)
 	if err != nil {
 		return JobHandle{}, err
 	}
-	return decodeJobID(raw)
+	return decodeJobHandle(raw, jobOwnerApp)
 }

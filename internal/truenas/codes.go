@@ -13,11 +13,14 @@ const (
 )
 
 // Middleware errnames carried in TRUENAS_CALL_ERROR data. ENOTAUTHENTICATED
-// means auth is required; EACCES means the session expired. The ENOENT
-// mapping for missing resources is source-informed but pending live
-// verification.
+// means auth is required; EACCES means the session expired.
+//
+// filesystem.get reports a missing file as CallError("{path} is not a file")
+// with the default EFAULT errno. CallError defaults errno to EFAULT whenever
+// no explicit errno is given, so EFAULT is not mapped globally to
+// ErrNotFound; the mapping is scoped to the filesystem.get job error in
+// ReadFile. See docs/contract.md.
 const (
 	errNameNotAuthenticated = "ENOTAUTHENTICATED"
 	errNameSessionExpired   = "EACCES"
-	errNameNotFound         = "ENOENT"
 )

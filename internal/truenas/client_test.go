@@ -206,60 +206,107 @@ func TestUpdateRedeployUseStringName(t *testing.T) {
 	}
 }
 
-func TestWaitJobFailureAndCancel(t *testing.T) {
+func TestWaitJobPollsToTerminalState(t *testing.T) {
 	srv := newMockServer(t)
 	c, _ := New(testConfig(t, srv))
 	defer c.Close()
 
-	// Failure: job 102 FAILED; mock returns TRUENAS_CALL_ERROR for waits.
-	srv.mu.Lock()
-	srv.jobWaitErr = &rpcError{
-		Code:    errCodeTrueNASCall,
-		Message: "job failed",
-		Data:    json.RawMessage(`{"errname":"ECOMPOSE"}`),
+	// Failed job: terminal state detail is preserved.
+	srv.setJob(102, "FAILED", "compose up failed")
+	err := c.WaitJob(context.Background(), JobHandle{ID: 102, owner: jobOwnerApp})
+	var jobErr *JobError
+	if !errors.As(err, &jobErr) {
+		t.Fatalf("expected JobError, got %v", err)
 	}
-	srv.mu.Unlock()
-
-	err := c.WaitJob(context.Background(), JobHandle{ID: 102})
-	var apiErr *APIError
-	if !errors.As(err, &apiErr) {
-		t.Fatalf("expected APIError, got %v", err)
-	}
-	if apiErr.Code != errCodeTrueNASCall {
-		t.Fatalf("code = %d", apiErr.Code)
+	if jobErr.Job.State != JobFailed || jobErr.Job.Error != "compose up failed" {
+		t.Fatalf("job error detail = %+v", jobErr.Job)
 	}
 
-	// Cancel: gate blocks the server; client ctx expires; job keeps running.
-	srv.mu.Lock()
-	srv.jobWaitErr = nil
-	gate := make(chan struct{})
-	srv.jobWaitGate = gate
-	srv.mu.Unlock()
+	// Success job: nil.
+	srv.setJob(101, "SUCCESS", "")
+	if err := c.WaitJob(context.Background(), JobHandle{ID: 101, owner: jobOwnerApp}); err != nil {
+		t.Fatal(err)
+	}
 
+	// The legacy wrapper trap: core.job_wait must never be relied on.
+	if n := srv.jobWaitCalls(); n != 0 {
+		t.Fatalf("core.job_wait called %d times, want 0", n)
+	}
+}
+
+func TestWaitJobBlocksUntilTerminalThenReturns(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	srv.setJob(103, "RUNNING", "")
+	done := make(chan error, 1)
+	go func() {
+		done <- c.WaitJob(context.Background(), JobHandle{ID: 103, owner: jobOwnerApp})
+	}()
+
+	// Still running: the wait must not have returned yet.
+	select {
+	case err := <-done:
+		t.Fatalf("WaitJob returned early: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	srv.setJob(103, "SUCCESS", "")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitJob: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitJob did not return after terminal state")
+	}
+}
+
+func TestWaitJobContextCancelKeepsJobRunning(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	srv.setJob(103, "RUNNING", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	err = c.WaitJob(ctx, JobHandle{ID: 103})
+	err := c.WaitJob(ctx, JobHandle{ID: 103, owner: jobOwnerApp})
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded, got %v", err)
 	}
-	// Release the gate so the mock can serve the next request, then verify
-	// Abort is independent of the canceled wait.
-	close(gate)
-	srv.mu.Lock()
-	srv.jobWaitGate = nil
-	srv.mu.Unlock()
-	if err := c.Abort(context.Background(), JobHandle{ID: 103}); err != nil {
+	// The job is still running server-side; Abort is independent.
+	if err := c.Abort(context.Background(), JobHandle{ID: 103, owner: jobOwnerApp}); err != nil {
 		t.Fatalf("abort: %v", err)
 	}
 }
 
+func TestJobHandleRejectsUnknownOwner(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	if _, err := c.Job(context.Background(), JobHandle{ID: 1}); err == nil {
+		t.Fatal("expected error for handle without owner")
+	}
+	if err := c.WaitJob(context.Background(), JobHandle{ID: 1}); err == nil {
+		t.Fatal("expected error for handle without owner")
+	}
+	if err := c.Abort(context.Background(), JobHandle{ID: 1}); err == nil {
+		t.Fatal("expected error for handle without owner")
+	}
+}
+
 func TestErrorMapping(t *testing.T) {
+	// filesystem.get reports missing files as EFAULT, and CallError defaults
+	// errno to EFAULT, so EFAULT is not mapped globally; ReadFile scopes the
+	// mapping to the filesystem.get job error.
 	notFound := &APIError{
 		Code: errCodeTrueNASCall,
-		Data: `{"errname":"ENOENT","reason":"no such file"}`,
+		Data: `{"errname":"EFAULT","reason":"/x is not a file"}`,
 	}
-	if !errors.Is(notFound, ErrNotFound) {
-		t.Fatal("ENOENT should map to ErrNotFound")
+	if errors.Is(notFound, ErrNotFound) {
+		t.Fatal("EFAULT should not map globally to ErrNotFound")
 	}
 	auth := &APIError{
 		Code: errCodeTrueNASCall,
@@ -336,6 +383,7 @@ func TestReadFileDownloadFlow(t *testing.T) {
 	c, _ := New(testConfig(t, srv))
 	defer c.Close()
 
+	srv.setJob(104, "SUCCESS", "")
 	rc, err := c.ReadFile(context.Background(), "/mnt/tank/apps/reconciler-test/docker-compose.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -353,6 +401,125 @@ func TestReadFileDownloadFlow(t *testing.T) {
 	srv.mu.Unlock()
 	if hits != 1 {
 		t.Fatalf("download hits = %d", hits)
+	}
+	// The download job is owned by the transfer identity.
+	if len(srv.callsFor("transfer")) == 0 {
+		t.Fatal("transfer identity never called")
+	}
+	found := false
+	for _, call := range srv.callsFor("transfer") {
+		if call.method == "core.get_jobs" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("download job was not polled on the transfer session")
+	}
+}
+
+func TestReadFileMissingFileMapsToNotFound(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	srv.setJob(104, "FAILED", "/mnt/tank/apps/missing/docker-compose.yaml is not a file")
+	_, err := c.ReadFile(context.Background(), "/mnt/tank/apps/missing/docker-compose.yaml")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestWriteFileJobOwnedByTransferIdentity(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	h, err := c.WriteFile(context.Background(), "/mnt/tank/apps/x/docker-compose.yaml", strings.NewReader("services: {}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.setJob(h.ID, "SUCCESS", "")
+	if err := c.WaitJob(context.Background(), h); err != nil {
+		t.Fatal(err)
+	}
+	// The upload job must be waited on through the transfer session, never
+	// the scoped app session.
+	polled := false
+	for _, call := range srv.callsFor("transfer") {
+		if call.method == "core.get_jobs" {
+			polled = true
+		}
+	}
+	if !polled {
+		t.Fatal("upload job not polled on transfer session")
+	}
+	for _, call := range srv.callsFor("reconciler") {
+		if call.method == "core.get_jobs" {
+			t.Fatal("app session polled a transfer-owned job")
+		}
+	}
+}
+
+func TestPinnedAPIVersionRoute(t *testing.T) {
+	srv := newMockServer(t)
+	cfg := testConfig(t, srv)
+	cfg.APIVersion = "v25.10.5"
+	c, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	v, err := c.Version(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v != "TrueNAS-25.10.1" {
+		t.Fatalf("version = %q", v)
+	}
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	found := false
+	for _, p := range srv.paths {
+		if p == "/api/v25.10.5" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("pinned route not requested, paths = %v", srv.paths)
+	}
+}
+
+func TestInFlightFailureSurfacesErrConnection(t *testing.T) {
+	srv := newMockServer(t)
+	srv.mu.Lock()
+	srv.blockMethod = "system.version"
+	srv.mu.Unlock()
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.Version(context.Background())
+		done <- err
+	}()
+
+	select {
+	case <-srv.blockSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked method never reached the server")
+	}
+	// Release the block; the mock closes the connection while the call is
+	// in flight.
+	close(srv.blockRelease)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrConnection) {
+			t.Fatalf("expected ErrConnection, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight call never returned")
 	}
 }
 

@@ -4,12 +4,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"strings"
 )
+
+// isFileMissing reports whether a filesystem.get job error describes a
+// missing file. filesystem.get raises CallError("{path} is not a file")
+// with the default EFAULT errno.
+func isFileMissing(jobErr string) bool {
+	return strings.Contains(jobErr, "is not a file") || strings.Contains(jobErr, "EFAULT")
+}
 
 // WriteFile uploads content to path via the supported multipart
 // POST /_upload endpoint, which invokes filesystem.put. It requires
@@ -81,7 +89,9 @@ func (c *Client) WriteFile(ctx context.Context, path string, r io.Reader) (JobHa
 	if err := json.Unmarshal(body, &out); err != nil {
 		return JobHandle{}, fmt.Errorf("truenas: POST /_upload: unexpected response: %w", err)
 	}
-	return JobHandle{ID: out.JobID}, nil
+	// The upload job runs under the transfer session, so the handle carries
+	// that owner and Job/WaitJob/Abort route to the transfer session.
+	return JobHandle{ID: out.JobID, owner: jobOwnerTransfer}, nil
 }
 
 // ReadFile streams the content of a dataset path via the supported download
@@ -113,9 +123,15 @@ func (c *Client) ReadFile(ctx context.Context, path string) (io.ReadCloser, erro
 		return nil, fmt.Errorf("truenas: core.download: unexpected download url: %w", err)
 	}
 
-	// Wait for the download job server-side; failure raises (missing file
-	// maps to ErrNotFound via APIError.Is).
-	if err := c.WaitJob(ctx, JobHandle{ID: jobID}); err != nil {
+	// Wait for the download job on the transfer session that owns it.
+	// A missing file raises filesystem.get EFAULT ("is not a file"); map
+	// that to ErrNotFound.
+	waitHandle := JobHandle{ID: jobID, owner: jobOwnerTransfer}
+	if err := c.WaitJob(ctx, waitHandle); err != nil {
+		var jobErr *JobError
+		if errors.As(err, &jobErr) && isFileMissing(jobErr.Job.Error) {
+			return nil, fmt.Errorf("%w: file %q: %v", ErrNotFound, path, err)
+		}
 		return nil, err
 	}
 

@@ -99,7 +99,12 @@ type session struct {
 	logged  bool
 	closed  bool
 	nextID  atomic.Int64
-	pending map[int64]chan rpcResponse
+	pending map[int64]chan callOutcome
+
+	// readLimit bounds a single inbound WebSocket message. coder/websocket
+	// defaults to 32768 bytes, below the 64 KiB authenticated server bound,
+	// which could drop a large app.query response mid-message.
+	readLimit int64
 
 	writeMu sync.Mutex // serializes writes on the connection
 }
@@ -124,6 +129,13 @@ type rpcError struct {
 	Code    int             `json:"code"`
 	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data,omitempty"`
+}
+
+// callOutcome is the result delivered to a waiting call: either a correlated
+// JSON-RPC response or a transport failure wrapped in ErrConnection.
+type callOutcome struct {
+	resp rpcResponse
+	err  error
 }
 
 // New validates cfg and returns a Client. It does not contact the network;
@@ -191,13 +203,14 @@ func New(cfg Config) (*Client, error) {
 
 func newSession(base *url.URL, id Identity, apiVer string, hc *http.Client, dialTO time.Duration) *session {
 	return &session{
-		baseURL:  base,
-		apiKey:   id.APIKey,
-		username: id.Username,
-		apiVer:   apiVer,
-		http:     hc,
-		dialTO:   dialTO,
-		pending:  map[int64]chan rpcResponse{},
+		baseURL:   base,
+		apiKey:    id.APIKey,
+		username:  id.Username,
+		apiVer:    apiVer,
+		http:      hc,
+		dialTO:    dialTO,
+		pending:   map[int64]chan callOutcome{},
+		readLimit: 128 * 1024,
 	}
 }
 
@@ -250,13 +263,13 @@ func (s *session) close() error {
 	s.conn = nil
 	s.logged = false
 	pending := s.pending
-	s.pending = map[int64]chan rpcResponse{}
+	s.pending = map[int64]chan callOutcome{}
 	s.mu.Unlock()
 
 	failErr := fmt.Errorf("%w: session closed", ErrConnection)
 	for _, ch := range pending {
 		select {
-		case ch <- rpcResponse{Error: &rpcError{Code: errCodeTooMany, Message: failErr.Error()}}:
+		case ch <- callOutcome{err: failErr}:
 		default:
 		}
 	}
@@ -295,6 +308,7 @@ func (s *session) ensureConn(ctx context.Context) (*websocket.Conn, error) {
 			}
 			return nil, fmt.Errorf("%w: dial %s: %w", ErrConnection, s.wsURL(), err)
 		}
+		conn.SetReadLimit(s.readLimit)
 		s.conn = conn
 		go s.readLoop(conn)
 	}
@@ -360,12 +374,12 @@ func (s *session) readLoop(conn *websocket.Conn) {
 			s.conn = nil
 			s.logged = false
 			pending := s.pending
-			s.pending = map[int64]chan rpcResponse{}
+			s.pending = map[int64]chan callOutcome{}
 			s.mu.Unlock()
 			failErr := fmt.Errorf("%w: connection closed: %v", ErrConnection, err)
 			for _, ch := range pending {
 				select {
-				case ch <- rpcResponse{Error: &rpcError{Code: errCodeTooMany, Message: failErr.Error()}}:
+				case ch <- callOutcome{err: failErr}:
 				default:
 				}
 			}
@@ -387,7 +401,7 @@ func (s *session) readLoop(conn *websocket.Conn) {
 		s.mu.Unlock()
 		if ok {
 			select {
-			case ch <- resp:
+			case ch <- callOutcome{resp: resp}:
 			default:
 			}
 		}
@@ -411,7 +425,7 @@ func (s *session) callRaw(ctx context.Context, conn *websocket.Conn, method stri
 		return nil, fmt.Errorf("truenas: marshal %s: %w", method, err)
 	}
 
-	ch := make(chan rpcResponse, 1)
+	ch := make(chan callOutcome, 1)
 	s.mu.Lock()
 	if s.closed || s.conn == nil {
 		s.mu.Unlock()
@@ -434,7 +448,11 @@ func (s *session) callRaw(ctx context.Context, conn *websocket.Conn, method stri
 	// The pending entry is removed by readLoop when the response is
 	// delivered; removing it here would race with a fast response.
 	select {
-	case resp := <-ch:
+	case outcome := <-ch:
+		if outcome.err != nil {
+			return nil, outcome.err
+		}
+		resp := outcome.resp
 		if resp.Error != nil {
 			return nil, &APIError{
 				Method:  method,

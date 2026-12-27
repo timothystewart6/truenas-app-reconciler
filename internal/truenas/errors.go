@@ -41,20 +41,14 @@ func (e *APIError) Error() string {
 
 // Is maps TRUENAS_CALL_ERROR errnames to the sentinels above so callers can
 // use errors.Is. ENOTAUTHENTICATED means auth is required and EACCES means
-// the session expired; both map to ErrUnauthorized. The ENOENT mapping for
-// missing resources is source-informed but pending live verification; see
-// docs/contract.md.
+// the session expired; both map to ErrUnauthorized. The missing-file error
+// for filesystem.get is scoped to ReadFile's job handling rather than mapped
+// here, because CallError defaults errno to EFAULT; see docs/contract.md.
 func (e *APIError) Is(target error) bool {
-	if e.Code != errCodeTrueNASCall {
+	if e.Code != errCodeTrueNASCall || target != ErrUnauthorized {
 		return false
 	}
-	switch target {
-	case ErrNotFound:
-		return containsErrName(e.Data, errNameNotFound)
-	case ErrUnauthorized:
-		return containsErrName(e.Data, errNameNotAuthenticated) || containsErrName(e.Data, errNameSessionExpired)
-	}
-	return false
+	return containsErrName(e.Data, errNameNotAuthenticated) || containsErrName(e.Data, errNameSessionExpired)
 }
 
 // containsErrName reports whether a TRUENAS_CALL_ERROR data payload names
