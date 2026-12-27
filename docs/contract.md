@@ -173,6 +173,9 @@ listing needs CATALOG_READ.
   `WaitJob` returns a `*JobError` carrying the final job entry on a FAILED or
   ABORTED terminal state, and `ctx.Err()` when the caller's context expires;
   the job keeps running on the server in that case and `Abort` stops it.
+  A transient transport drop during polling surfaces as `ErrConnection` only
+  if it outlives the caller's context; otherwise `WaitJob` reconnects and
+  retries the poll, since the job keeps running server-side.
 
 ## File transfer
 

@@ -163,11 +163,17 @@ func (m *mockServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		m.recordCall(user, req.Method)
 
-		if m.blockMethod != "" && req.Method == m.blockMethod {
+		m.mu.Lock()
+		block := m.blockMethod != "" && req.Method == m.blockMethod
+		m.mu.Unlock()
+		if block {
 			close(m.blockSeen)
 			<-m.blockRelease
 			// Kill the connection while the call is in flight.
 			conn.CloseNow()
+			m.mu.Lock()
+			m.blockMethod = ""
+			m.mu.Unlock()
 			return
 		}
 

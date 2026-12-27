@@ -3,6 +3,7 @@ package truenas
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -128,7 +129,10 @@ func (s *session) job(ctx context.Context, h JobHandle) (*Job, error) {
 //
 // A FAILED or ABORTED terminal state returns a *JobError carrying the final
 // job entry. If ctx is canceled or expires, WaitJob returns ctx.Err() and
-// the job keeps running on the server; use Abort to stop it.
+// the job keeps running on the server; use Abort to stop it. A transient
+// transport drop during polling (an ErrConnection failure) leaves the job
+// running server-side, so WaitJob reconnects and retries the poll, bounded
+// by ctx.
 func (c *Client) WaitJob(ctx context.Context, h JobHandle) error {
 	s, err := c.sessionFor(h)
 	if err != nil {
@@ -139,6 +143,14 @@ func (c *Client) WaitJob(ctx context.Context, h JobHandle) error {
 	for {
 		job, err := s.job(ctx, h)
 		if err != nil {
+			if errors.Is(err, ErrConnection) {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-ticker.C:
+				}
+				continue
+			}
 			return err
 		}
 		switch job.State {

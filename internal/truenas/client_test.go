@@ -281,6 +281,40 @@ func TestWaitJobContextCancelKeepsJobRunning(t *testing.T) {
 	}
 }
 
+func TestWaitJobRetriesConnectionDrop(t *testing.T) {
+	srv := newMockServer(t)
+	srv.setJob(104, "SUCCESS", "")
+	srv.mu.Lock()
+	srv.blockMethod = "core.get_jobs"
+	srv.mu.Unlock()
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- c.WaitJob(context.Background(), JobHandle{ID: 104, owner: jobOwnerApp})
+	}()
+
+	select {
+	case <-srv.blockSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked poll never reached the server")
+	}
+	// Release the block; the mock closes the connection with the poll in
+	// flight. WaitJob must reconnect, retry the poll, and observe the
+	// terminal state instead of surfacing ErrConnection.
+	close(srv.blockRelease)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WaitJob after retry: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("WaitJob never recovered from the connection drop")
+	}
+}
+
 func TestJobHandleRejectsUnknownOwner(t *testing.T) {
 	srv := newMockServer(t)
 	c, _ := New(testConfig(t, srv))
