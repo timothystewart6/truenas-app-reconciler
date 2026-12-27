@@ -579,6 +579,42 @@ func TestConcurrentCallsCorrelate(t *testing.T) {
 	}
 }
 
+func TestWaitJobReturnsOnClientClose(t *testing.T) {
+	srv := newMockServer(t)
+	srv.setJob(105, "RUNNING", "")
+	srv.mu.Lock()
+	srv.blockMethod = "core.get_jobs"
+	srv.mu.Unlock()
+	c, _ := New(testConfig(t, srv))
+
+	// Poll a job that never completes, with an unbounded context, then close
+	// the client. WaitJob must return the ErrConnection error instead of
+	// retrying a permanently closed session.
+	done := make(chan error, 1)
+	go func() {
+		done <- c.WaitJob(context.Background(), JobHandle{ID: 105, owner: jobOwnerApp})
+	}()
+
+	select {
+	case <-srv.blockSeen:
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked poll never reached the server")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	close(srv.blockRelease)
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrConnection) {
+			t.Fatalf("expected ErrConnection after close, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitJob kept retrying after Client.Close")
+	}
+}
+
 func TestCloseIdempotentAndFailsPending(t *testing.T) {
 	srv := newMockServer(t)
 	c, _ := New(testConfig(t, srv))

@@ -240,6 +240,10 @@ Each session sets a 128 KiB WebSocket read limit, above the server's 64 KiB
 authenticated message bound, so large responses are not dropped mid-message.
 In-flight calls that fail on transport loss are returned wrapped in
 `ErrConnection` for `errors.Is`.
+`Client.Close` is permanent: pending calls and later calls on a closed
+session fail with `ErrConnection`, and a `WaitJob` poll in flight when the
+client is closed returns immediately with that error instead of retrying, so
+shutdown ordering does not need to cancel waits.
 
 ## Verification status
 

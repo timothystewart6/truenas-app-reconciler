@@ -22,6 +22,12 @@ var (
 	ErrConnection = errors.New("truenas: connection error")
 )
 
+// errSessionClosed marks a permanent session closure (Client.Close). It
+// wraps ErrConnection so errors.Is(err, ErrConnection) still matches, while
+// internal callers can distinguish permanent closure from the transient
+// transport failures that are safe to retry.
+var errSessionClosed = fmt.Errorf("%w: session closed", ErrConnection)
+
 // APIError is an error response returned by a TrueNAS middleware method.
 // Code and Message carry the values reported by the server; Method names
 // the RPC method that produced the error.

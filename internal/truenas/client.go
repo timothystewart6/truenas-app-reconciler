@@ -266,10 +266,9 @@ func (s *session) close() error {
 	s.pending = map[int64]chan callOutcome{}
 	s.mu.Unlock()
 
-	failErr := fmt.Errorf("%w: session closed", ErrConnection)
 	for _, ch := range pending {
 		select {
-		case ch <- callOutcome{err: failErr}:
+		case ch <- callOutcome{err: errSessionClosed}:
 		default:
 		}
 	}
@@ -285,7 +284,7 @@ func (s *session) ensureConn(ctx context.Context) (*websocket.Conn, error) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil, fmt.Errorf("%w: session is closed", ErrConnection)
+		return nil, errSessionClosed
 	}
 	if s.conn != nil && s.logged {
 		conn := s.conn
@@ -427,7 +426,11 @@ func (s *session) callRaw(ctx context.Context, conn *websocket.Conn, method stri
 
 	ch := make(chan callOutcome, 1)
 	s.mu.Lock()
-	if s.closed || s.conn == nil {
+	if s.closed {
+		s.mu.Unlock()
+		return nil, errSessionClosed
+	}
+	if s.conn == nil {
 		s.mu.Unlock()
 		return nil, fmt.Errorf("%w: no active connection", ErrConnection)
 	}
