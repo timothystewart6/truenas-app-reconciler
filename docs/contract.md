@@ -3,10 +3,11 @@
 Target: TrueNAS SCALE 25.10 (Goldeye). Source-verified against pinned upstream
 tags TS-25.10.10 in `truenas/middleware` and `truenas/webui`, plus
 `tns-project/api_client` commit 7c60e7b. Part of the contract has been
-confirmed against a live SCALE 25.10.5 (API schema v25.10.5) target under
-strict TLS with read-only and disposable-app qualifications; items still
-marked LIVE-VERIFY await their own evidence. Full sanitized evidence with
-source links lives in the private Kaneo TAR-1 task.
+confirmed against a live TrueNAS SCALE 25.10.10 system (OS build
+TrueNAS-25.10.10, API current advertising schema v25.10.5) under strict TLS
+with read-only and disposable-app qualifications; items still marked
+LIVE-VERIFY await their own evidence. Full sanitized evidence with source
+links lives in the private Kaneo TAR-1 task.
 
 ## Endpoint and protocol
 
@@ -29,13 +30,17 @@ source links lives in the private Kaneo TAR-1 task.
 
 - Server notifications (`collection_update`, `notify_unsubscribed`) carry no
   id and are ignored by this client.
-- Message limits (utils/limits.py): unauthenticated WebSocket messages are
-  capped at 8 KiB (connection closed with INVALID_TEXT), authenticated at
-  64 KiB. The 2 MiB file-transfer cap applies only to whitelisted methods
-  classified as file transfer (`filesystem.file_receive`,
-  `failover.datastore.sql`, `failover.jobs_copy.receive_job`);
-  `filesystem.file_receive` is private and not callable by clients. It is not
-  an HTTP upload limit. `POST /_upload` runs behind nginx with
+- Message limits (utils/limits.py) are enforced on messages the client
+  sends to the server: unauthenticated messages are capped at 8 KiB
+  (connection closed with INVALID_TEXT), authenticated at 64 KiB. The 2 MiB
+  file-transfer cap applies only to whitelisted methods classified as file
+  transfer (`filesystem.file_receive`, `failover.datastore.sql`,
+  `failover.jobs_copy.receive_job`); `filesystem.file_receive` is private and
+  not callable by clients. It is not an HTTP upload limit. These caps apply
+  to incoming requests from the client, not to the replies the server sends
+  back, so they do not bound reply sizes; query and list calls are bounded
+  at the source instead (see the app.query call notes below). `POST /_upload`
+  runs behind nginx with
   `client_max_body_size 0`, so the middleware job handles size.
 - Method concurrency semaphore is 10/20; exceeding it yields -32000.
   Unauthenticated connections are rate-limited.
@@ -100,9 +105,10 @@ listing needs CATALOG_READ.
 - `app.update` takes `[app_name, {custom_compose_config_string:"..."}]`; the
   config key sits directly on positional argument 2. An earlier
   `{update:{custom_compose_config_string:"..."}}` nesting was inferred from
-  `plugins/apps/crud.py` `do_update` but rejected by the live SCALE 25.10.5
-  service, whose official schema puts it directly. The payload is validated,
-  the config rewritten, `app.query` CHANGED emitted, then
+  `plugins/apps/crud.py` `do_update` but rejected by the live SCALE 25.10.10
+  service (API schema v25.10.5), whose official schema puts it directly. The
+  payload is validated, the config rewritten, `app.query` CHANGED emitted,
+  then
   `docker compose up --force-recreate --remove-orphans` runs unless the app
   is STOPPED. Update on a running app is effectively a redeploy.
 - `app.redeploy [app_name]` re-renders the stored config and runs the same
@@ -250,10 +256,12 @@ Package `internal/truenas`:
 Credentials are injected by the caller, never logged. TLS verification is on
 by default for both HTTPS and WSS; `Config.TLSConfig` applies to both. One
 WebSocket session per identity is created lazily and closed with `Close`.
-Each session sets a 128 KiB WebSocket read limit, above the server's 64 KiB
-authenticated message bound, so large responses are not dropped mid-message.
-In-flight calls that fail on transport loss are returned wrapped in
-`ErrConnection` for `errors.Is`.
+Each session raises the WebSocket read limit to 128 KiB as a defensive
+ceiling on a single inbound message. The server's 8 KiB/64 KiB caps apply to
+incoming requests and therefore do not bound outgoing replies, so app query
+and list calls are bounded at the source instead, with server-side filter
+and paged listing. In-flight calls that fail on transport loss are returned
+wrapped in `ErrConnection` for `errors.Is`.
 `Client.Close` is permanent: pending calls and later calls on a closed
 session fail with `ErrConnection`, and a `WaitJob` poll in flight when the
 client is closed returns immediately with that error instead of retrying, so
@@ -273,20 +281,24 @@ shutdown ordering does not need to cancel waits.
   missing-file mapping, the pinned `/api/v25.10.5` route, in-flight
   connection failure wrapping, error mapping, concurrent call correlation,
   and close semantics.
-- Live qualification has confirmed against a real SCALE 25.10.5 target over
-  strict TLS: HTTPS file transfer, external compose include transfer and
-  redeploy re-read, and the direct app.update payload. The read-only
-  app-query lookup/list retest runs at the exact candidate revision; the
-  remaining LIVE-VERIFY items above await their own evidence.
+- Exercised live against the production TrueNAS SCALE 25.10.10 system
+  (OS build TrueNAS-25.10.10, API current advertising v25.10.5) over strict
+  TLS with an API-key identity, read-only or on an approved disposable app:
+  app-query exact-name lookup and bounded paged listing (92 apps counted,
+  92 unique paged results, filter present and missing, `active_workloads`
+  returned as an object), job completion status via WaitJob polling to
+  terminal states, HTTPS file transfer, external Compose include transfer
+  and redeploy re-read, and the corrected direct app.update payload.
+- Not yet exercised: `app.update` on a STOPPED app, transfer sizes at the
+  real middleware size boundary, and negative least-privilege tests for the
+  scoped write path. These remain in the open items below.
 
-## Open items (LIVE-VERIFY)
+## Open items (not yet exercised live)
 
 1. Whether `app.update` on a STOPPED app leaves the config changed without
    redeploying (expected from trigger_compose logic).
 2. Exact job payload shape and timing under legacy_jobs=true.
-3. Upload behavior under real middleware job size handling.
-4. Whether a scoped account can write files through any supported non-
-   FULL_ADMIN path (source review says no).
-5. Confirming the pinned AppEntry modeling live (the client models the
-   active_workloads object shape from TS-25.10.10 source; the read-only
-   query retest at the exact candidate revision covers this).
+3. Transfer sizes at the real middleware size boundary.
+4. Negative least-privilege tests, including whether a scoped account can
+   write files through any supported non-FULL_ADMIN path (source review says
+   no).
