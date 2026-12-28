@@ -498,8 +498,13 @@ func (r *Reconciler) writeVerified(ctx context.Context, path string, content []b
 	return nil
 }
 
-// createAndVerify creates the missing custom app with the external include and
-// confirms the registration references the destination path.
+// createAndVerify creates the missing custom app with the external include,
+// confirms the registration references the destination path, and confirms the
+// app settled afterward. A create whose app settles CRASHED is a failed apply:
+// it returns an actionable error so the caller does not record the revision as
+// applied and a later pass retries it, matching the redeploy policy. A stopped
+// settle is not a failure; the app was never operator-stopped and nothing is
+// redeployed for it here.
 func (r *Reconciler) createAndVerify(ctx context.Context, target Target) (truenas.AppEntryState, error) {
 	req := truenas.CreateAppRequest{
 		Name:          target.AppName,
@@ -527,6 +532,9 @@ func (r *Reconciler) createAndVerify(ctx context.Context, target Target) (truena
 	state, err := r.settle(ctx, target.AppName)
 	if err != nil {
 		return "", fmt.Errorf("reconcile: app %q did not settle after create: %w", target.AppName, err)
+	}
+	if state == truenas.AppStateCrashed {
+		return "", fmt.Errorf("reconcile: app %q settled CRASHED after create; the apply was not recorded and a later pass retries it", target.AppName)
 	}
 	return state, nil
 }

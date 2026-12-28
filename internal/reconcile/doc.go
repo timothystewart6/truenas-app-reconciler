@@ -20,10 +20,10 @@
 // restored because they take effect at the next start, but the revision is not
 // recorded as applied, the pending claim stays staged, and the pass reports
 // the deferral instead of convergence, so a later pass completes the redeploy
-// once the app is running. A redeploy that settles CRASHED is a failed apply
-// reported as an actionable error and retried by a later pass, not a
-// convergence. Both cover only this reconciler's own triggered redeploy, not
-// periodic runtime health repair.
+// once the app is running. A create or redeploy that settles CRASHED is a
+// failed apply reported as an actionable error and retried by a later pass,
+// not a convergence. Both cover only this reconciler's own triggered work,
+// not periodic runtime health repair.
 // Every file not declared as managed, including externally managed secret
 // files, is left untouched. Ownership is a bounded check of the top-level
 // include of the stored Compose document that app.config returns verbatim, so

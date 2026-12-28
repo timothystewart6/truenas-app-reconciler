@@ -488,6 +488,72 @@ func TestReconcileCreateDeployFailureIsRetried(t *testing.T) {
 	}
 }
 
+func TestReconcileCreateCrashedFailsNotConverged(t *testing.T) {
+	f, rec := ownedFixture(t)
+	delete(f.apps, testApp)
+	f.createState = truenas.AppStateCrashed
+
+	// A fresh app whose create job succeeds but settles CRASHED is a failed
+	// apply, not a convergence: the revision must not be recorded as applied.
+	res, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected an error when the created app settles CRASHED")
+	}
+	if !strings.Contains(err.Error(), "CRASHED") {
+		t.Errorf("error = %v, want a CRASHED create failure", err)
+	}
+	if res.Converged {
+		t.Error("Converged = true despite a CRASHED create")
+	}
+	// The app was created and the claim was staged before the mutation, so the
+	// durable state holds a pending claim for the current revision.
+	if _, err := f.FindAppByName(context.Background(), testApp); err != nil {
+		t.Fatalf("app was not created: %v", err)
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || !st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want a pending claim for the current revision", st, ok)
+	}
+}
+
+func TestReconcileCrashedCreateRetriedAcrossInvocations(t *testing.T) {
+	f, rec := ownedFixture(t)
+	delete(f.apps, testApp)
+	f.createState = truenas.AppStateCrashed
+
+	first, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil || first.Converged {
+		t.Fatal("expected a non-converged error on a CRASHED create")
+	}
+	st, _ := readStateRecord(t, f, testTarget())
+	if !st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v, want a pending claim for the current revision", st)
+	}
+
+	// A fresh process retries the pending apply. The app exists and crashes on
+	// a second failed attempt would fail again, so this models the recovery:
+	// the redeploy now succeeds and the apply is recorded.
+	f.mu.Lock()
+	f.apps[testApp].state = truenas.AppStateCrashed
+	f.mu.Unlock()
+	rec2 := newTestReconciler(f)
+	second, err := rec2.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if !second.Converged {
+		t.Error("Converged = false on retry")
+	}
+	want := []Action{{Kind: RedeployAction, App: testApp, Path: testPath}}
+	if !equalActions(second.Actions, want) {
+		t.Errorf("retry Actions = %v, want redeploy only", second.Actions)
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record", st, ok)
+	}
+}
+
 func TestReconcileStoppedAppDefersApplyWithoutRedeploy(t *testing.T) {
 	f, rec := ownedFixture(t)
 	f.mu.Lock()
