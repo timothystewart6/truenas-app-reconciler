@@ -23,3 +23,12 @@ Git owns desired configuration, Doco CD owns scheduling and deployment of the he
 - Never automatically delete apps or data, or modify unmanaged resources.
 
 Validate API behavior, privileges, included-file redeployment, and runtime drift detection on a disposable app before claiming support.
+
+## Documentation and development
+
+- [Documentation](docs/README.md) covers the intended architecture, reconciliation behavior, development, and operations.
+- [Roadmap](ROADMAP.md) describes the initial release scope and planned work.
+- [Contributing](CONTRIBUTING.md) and [repository instructions](AGENTS.md) cover development and review.
+- [Security policy](SECURITY.md) explains how to report vulnerabilities privately.
+
+The project is in early development. These documents describe intended behavior, not a supported production deployment.

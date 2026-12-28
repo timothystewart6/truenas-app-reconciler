@@ -1,0 +1,35 @@
+name: Propose a change
+description: Suggest a feature, fix, refactor, documentation change, or other improvement.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search [existing issues](https://github.com/timothystewart6/truenas-app-reconciler/issues) and describe one coherent outcome. Do not include sensitive data.
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal and motivation
+      description: Describe the problem or opportunity, current behavior, and why a change is needed.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Scope and requirements
+      description: Identify important constraints, dependencies, compatibility, and reconciliation safety requirements.
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance criteria
+      description: Describe observable results and relevant test evidence that establish completion.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Link relevant issues, documentation, code, or verified upstream evidence.
+    validations:
+      required: false
