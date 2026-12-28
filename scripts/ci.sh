@@ -3,8 +3,9 @@ set -eu
 
 cd "$(git rev-parse --show-toplevel)"
 
-# Check the complete proposed change, including staged and unstaged files.
+# Check the index separately so an unstaged edit cannot hide a staged error.
 base=$(git merge-base HEAD origin/main)
+git diff --cached --check "$base" --
 git diff --check "$base" --
 
 printf 'Checking Go formatting\n'
