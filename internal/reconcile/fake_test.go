@@ -1,0 +1,304 @@
+package reconcile
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/timothystewart6/truenas-app-reconciler/internal/truenas"
+)
+
+// fakeClient is an in-memory AppClient that reproduces the reconcile-relevant
+// semantics of the TrueNAS middleware: a table of apps, a table of files,
+// job handles that WaitJob polls, and failure and concurrency injection. It
+// records every call so tests can assert which mutations were or were not
+// performed. CreateApp mirrors the middleware envelope for custom apps: the
+// request carries the config wrapped in custom_compose_config, the middleware
+// unwraps it and stores the raw compose document, and AppConfig returns that
+// stored document verbatim, with include at the top level (source-verified
+// against TS-25.10.10; see docs/contract.md).
+type fakeClient struct {
+	mu    sync.Mutex
+	apps  map[string]*fakeApp
+	files map[string][]byte
+	jobs  map[int]*fakeJob
+
+	nextJob int
+	calls   []string
+
+	// readErrs forces a specific error for a path on ReadFile.
+	readErrs map[string]error
+
+	// failWrite, failCreate, failRedeploy make the matching mutation return a
+	// failed job instead of applying.
+	failWrite       bool
+	failCreate      bool
+	failRedeploy    bool
+	readBackDiffers bool
+
+	// failCreateAfterWrite registers the app as created but returns a failed
+	// create job, reproducing a partial apply: the registration exists but the
+	// deploy never succeeded.
+	failCreateAfterWrite bool
+
+	// createState and redeployState set the app state applied on success.
+	createState   truenas.AppEntryState
+	redeployState truenas.AppEntryState
+
+	// flipAfter makes FindAppByName flip DEPLOYING to RUNNING after that many
+	// calls, to exercise the settle loop deterministically.
+	flipAfter int
+
+	// gate, when non-nil, blocks mutations until it is closed.
+	gate             chan struct{}
+	gateArrived      chan struct{}
+	gateSignaled     bool
+	arrivedMutations int
+
+	lastCreate *truenas.CreateAppRequest
+
+	waitPoll time.Duration
+}
+
+type fakeApp struct {
+	state  truenas.AppEntryState
+	config map[string]any
+}
+
+type fakeJob struct {
+	state  truenas.JobState
+	errMsg string
+}
+
+func newFakeClient() *fakeClient {
+	return &fakeClient{
+		apps:          map[string]*fakeApp{},
+		files:         map[string][]byte{},
+		jobs:          map[int]*fakeJob{},
+		readErrs:      map[string]error{},
+		createState:   truenas.AppStateRunning,
+		redeployState: truenas.AppStateRunning,
+		waitPoll:      time.Millisecond,
+	}
+}
+
+// blockedMutations reports how many mutation calls are waiting on the gate.
+func (f *fakeClient) blockedMutations() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.arrivedMutations
+}
+
+// addApp installs an app with the given state and config.
+func (f *fakeClient) addApp(name string, state truenas.AppEntryState, config map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.apps[name] = &fakeApp{state: state, config: config}
+}
+
+// setFile installs the file content at path.
+func (f *fakeClient) setFile(path string, content []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.files[path] = content
+}
+
+// callList returns a copy of the recorded calls.
+func (f *fakeClient) callList() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+// hasCall reports whether a recorded call contains the substring.
+func (f *fakeClient) hasCall(substr string) bool {
+	for _, c := range f.callList() {
+		if strings.Contains(c, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *fakeClient) record(call string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, call)
+}
+
+// block gates mutation calls for concurrency tests: mutations count arrivals
+// and wait on gate until it is closed; the first arrival also signals
+// gateArrived when set.
+func (f *fakeClient) block() {
+	f.mu.Lock()
+	gate := f.gate
+	arrived := f.gateArrived
+	first := false
+	if gate != nil {
+		first = !f.gateSignaled
+		f.gateSignaled = true
+		f.arrivedMutations++
+	}
+	f.mu.Unlock()
+	if gate == nil {
+		return
+	}
+	if first && arrived != nil {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+	}
+	<-gate
+}
+
+func (f *fakeClient) newJob(state truenas.JobState, errMsg string) truenas.JobHandle {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextJob++
+	id := f.nextJob
+	f.jobs[id] = &fakeJob{state: state, errMsg: errMsg}
+	return truenas.JobHandle{ID: id}
+}
+
+func (f *fakeClient) FindAppByName(ctx context.Context, name string) (*truenas.App, error) {
+	f.record("FindAppByName:" + name)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	app, ok := f.apps[name]
+	if !ok {
+		return nil, fmt.Errorf("%w: app %q", truenas.ErrNotFound, name)
+	}
+	if f.flipAfter > 0 {
+		f.flipAfter--
+		if f.flipAfter == 0 && app.state == truenas.AppStateDeploying {
+			app.state = truenas.AppStateRunning
+		}
+	}
+	return &truenas.App{Name: name, State: app.state}, nil
+}
+
+func (f *fakeClient) AppConfig(ctx context.Context, name string) (map[string]any, error) {
+	f.record("AppConfig:" + name)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	app, ok := f.apps[name]
+	if !ok {
+		return nil, fmt.Errorf("%w: app %q", truenas.ErrNotFound, name)
+	}
+	return app.config, nil
+}
+
+func (f *fakeClient) CreateApp(ctx context.Context, req truenas.CreateAppRequest) (truenas.JobHandle, error) {
+	f.record("CreateApp:" + req.Name)
+	cp := req
+	f.mu.Lock()
+	f.lastCreate = &cp
+	f.mu.Unlock()
+	f.block()
+	if f.failCreate {
+		return f.newJob(truenas.JobFailed, "create failed"), nil
+	}
+	f.mu.Lock()
+	if f.failCreateAfterWrite {
+		inc := make([]any, 0, len(req.Include))
+		for _, p := range req.Include {
+			inc = append(inc, p)
+		}
+		// The registration stores the unwrapped compose document.
+		f.apps[req.Name] = &fakeApp{state: truenas.AppStateDeploying, config: map[string]any{"include": inc}}
+		f.mu.Unlock()
+		return f.newJob(truenas.JobFailed, "create deploy failed"), nil
+	}
+	cfg := map[string]any{}
+	for k, v := range req.ComposeConfig {
+		cfg[k] = v
+	}
+	if len(req.Include) > 0 {
+		inc := make([]any, 0, len(req.Include))
+		for _, p := range req.Include {
+			inc = append(inc, p)
+		}
+		cfg["include"] = inc
+	}
+	// The middleware unwraps custom_compose_config and stores the raw compose
+	// document; app.config returns it verbatim, so the stored config carries
+	// include at the top level rather than under a wrapper key.
+	f.apps[req.Name] = &fakeApp{state: f.createState, config: cfg}
+	f.mu.Unlock()
+	return f.newJob(truenas.JobSuccess, ""), nil
+}
+
+func (f *fakeClient) RedeployApp(ctx context.Context, name string) (truenas.JobHandle, error) {
+	f.record("RedeployApp:" + name)
+	f.block()
+	if f.failRedeploy {
+		return f.newJob(truenas.JobFailed, "redeploy failed"), nil
+	}
+	f.mu.Lock()
+	if app, ok := f.apps[name]; ok {
+		app.state = f.redeployState
+	}
+	f.mu.Unlock()
+	return f.newJob(truenas.JobSuccess, ""), nil
+}
+
+func (f *fakeClient) WriteFile(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error) {
+	f.record("WriteFile:" + path)
+	f.block()
+	content, err := io.ReadAll(r)
+	if err != nil {
+		return truenas.JobHandle{}, err
+	}
+	if f.failWrite {
+		return f.newJob(truenas.JobFailed, "write failed"), nil
+	}
+	f.mu.Lock()
+	f.files[path] = content
+	f.mu.Unlock()
+	return f.newJob(truenas.JobSuccess, ""), nil
+}
+
+func (f *fakeClient) ReadFile(ctx context.Context, path string) (io.ReadCloser, error) {
+	f.record("ReadFile:" + path)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err, ok := f.readErrs[path]; ok {
+		return nil, err
+	}
+	content, ok := f.files[path]
+	if !ok {
+		return nil, fmt.Errorf("%w: file %q", truenas.ErrNotFound, path)
+	}
+	out := content
+	if f.readBackDiffers {
+		out = append([]byte("drifted\n"), content...)
+	}
+	return io.NopCloser(strings.NewReader(string(out))), nil
+}
+
+func (f *fakeClient) WaitJob(ctx context.Context, h truenas.JobHandle) error {
+	f.record("WaitJob")
+	for {
+		f.mu.Lock()
+		job, ok := f.jobs[h.ID]
+		f.mu.Unlock()
+		if !ok {
+			return fmt.Errorf("fake: job %d not found", h.ID)
+		}
+		switch job.state {
+		case truenas.JobSuccess:
+			return nil
+		case truenas.JobFailed, truenas.JobAborted:
+			return &truenas.JobError{Job: truenas.Job{ID: h.ID, State: job.state, Error: job.errMsg}}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(f.waitPoll):
+		}
+	}
+}

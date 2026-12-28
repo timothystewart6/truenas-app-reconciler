@@ -164,6 +164,19 @@ listing needs CATALOG_READ.
   disposable app re-read the external include file after it changed.
 - `app.redeploy` does not accept a new config and does not read arbitrary
   dataset files as the app config.
+- The `app.config` reply for a custom app is the stored compose document
+  verbatim, so `include` sits at the TOP LEVEL of the reply. Source-verified
+  against TS-25.10.10: `app.create` unwraps `custom_compose_config`
+  (`custom_app_utils.py` `validate_payload`), writes the raw dict to the app
+  version's `user_config.yaml` (`lifecycle.py` `update_app_config` /
+  `write_new_app_config`), and `app.config` returns that file verbatim
+  (`crud.py` `get_current_app_config`; the result is a plain dict). The webui
+  corroborates: the custom-app form renders `app.config` directly as the
+  compose document. The wrapped `custom_compose_config` form is the create
+  REQUEST envelope only. Live-verified on SCALE 25.10.10: an include-based
+  custom app created through that request envelope returns this top-level
+  `include` shape on `app.config` readback. The reconciler still fails safe
+  (refuses as ambiguous) on any shape mismatch.
 
 ## Jobs
 

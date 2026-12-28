@@ -128,6 +128,10 @@ func (c *Client) Apps(ctx context.Context) ([]App, error) {
 }
 
 // AppConfig returns the full stored config dict for an app via app.config.
+// For custom apps the middleware unwraps custom_compose_config at create time
+// and stores the raw compose document, so the reply is that document verbatim
+// with any include at the top level (source-verified against TS-25.10.10; see
+// docs/contract.md).
 func (c *Client) AppConfig(ctx context.Context, appName string) (map[string]any, error) {
 	raw, err := c.app.call(ctx, "app.config", []any{appName})
 	if err != nil {
