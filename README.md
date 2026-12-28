@@ -8,7 +8,7 @@ TrueNAS custom apps can reference a Compose file stored on a user-managed datase
 
 A successful deployment isn't enough. If a Compose file, application registration, or managed container drifts from the declared state, it should be restored even when Git hasn't changed.
 
-## How it works
+## How it will work
 
 Doco CD runs a small container on Git changes and periodically. Each invocation receives one desired Compose file and an explicit TrueNAS app and destination mapping. The reconciler compares actual and desired state, uses the native TrueNAS API to repair drift, waits for jobs to finish, and exits. A converged app is left alone.
 
@@ -20,15 +20,11 @@ Git owns desired configuration, Doco CD owns scheduling and deployment of the he
 - Restore missing or modified Compose files, create missing apps, and redeploy changed or drifted workloads.
 - Make retries safe, verify job completion, avoid overlapping mutations, and report failures accurately.
 - Ship a minimal non-root container with TLS verification, injected credentials, and a maintenance pause option.
+- Reconcile non-secret configuration and respond to externally managed secret changes without handling secret delivery.
 - Never automatically delete apps or data, or modify unmanaged resources.
 
-Validate API behavior, privileges, included-file redeployment, and runtime drift detection on a disposable app before claiming support.
+The TrueNAS API client is implemented, but the reconciler and container aren't available yet. See the [API contract](docs/contract.md) for verified behavior and limitations, and the [architecture](docs/architecture.md) for the planned reconciliation behavior.
 
-## Documentation and development
+## Contributing
 
-- [Documentation](docs/README.md) covers the intended architecture, reconciliation behavior, development, and operations.
-- [Roadmap](ROADMAP.md) describes the initial release scope and planned work.
-- [Contributing](CONTRIBUTING.md) and [repository instructions](AGENTS.md) cover development and review.
-- [Security policy](SECURITY.md) explains how to report vulnerabilities privately.
-
-The project is in early development. These documents describe intended behavior, not a supported production deployment.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development and testing, and [SECURITY.md](SECURITY.md) to report a vulnerability.

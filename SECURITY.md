@@ -1,17 +1,9 @@
 # Security policy
 
-This project is in early development. No stable release or long-term support schedule has been established. Include the exact commit, TrueNAS SCALE version, and relevant helper version when reporting a problem.
+The project is in early development and doesn't have a stable release yet.
 
-## Report a vulnerability
+Report vulnerabilities privately through GitHub's Security tab if private reporting is enabled, or contact the maintainer through an available private channel on the [maintainer's profile](https://github.com/timothystewart6). If needed, open an issue asking for a private contact without disclosing the vulnerability.
 
-Use the repository's GitHub Security tab and private vulnerability reporting if available. Otherwise, contact the maintainer privately through a channel on the [maintainer's GitHub profile](https://github.com/timothystewart6). If no private channel is available, open an issue asking for one without disclosing vulnerability details.
+Include the affected revision, TrueNAS version, impact, and a safe reproduction using synthetic configuration. Don't share credentials, real app configuration, private endpoints, or exploit details publicly.
 
-Include the affected version, impact, sanitized configuration, and a minimal reproduction using synthetic data or an authorized disposable app. Never post credentials, secret values, private infrastructure details, or exploit details in public issues or PRs.
-
-## Project-specific risks
-
-The helper is intended to change files and app state through TrueNAS middleware. Treat unauthorized app or path selection, privilege escalation, disabled TLS verification, credential leakage, unsafe file replacement, overlapping mutations, unwanted redeployments, and app or data loss as security or data-integrity concerns.
-
-Do not test against production or someone else's TrueNAS system. If unexpected mutations occur, pause reconciliation and preserve sanitized evidence rather than repeating the operation. See [operations](docs/operations.md) and [evidence hygiene](docs/evidence-hygiene.md).
-
-No response-time guarantee, bug bounty, or supported production deployment is promised. Coordinate disclosure with the maintainer.
+File transfer on TrueNAS SCALE 25.10 requires a privileged credential. Treat unauthorized file or app mutations, credential leaks, and unintended data loss as security concerns. Stop reconciliation and preserve evidence if a failure may have affected other resources.

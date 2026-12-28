@@ -1,32 +1,23 @@
 # Architecture
 
-## Responsibilities
+Git defines the desired Compose file and explicitly managed non-secret configuration. Doco CD runs the helper on Git changes and periodically. The helper reconciles one app through the supported TrueNAS middleware API, verifies the result, and exits. TrueNAS owns app and container lifecycle.
 
-The intended design is a small Go executable in a one-shot container. Each invocation handles one explicit application mapping. It compares declared state with actual state, reconciles qualified differences, verifies the outcome, and exits.
+The API client is implemented in `internal/truenas`. See the [API contract](contract.md) for verified endpoints, permissions, and limitations. The following describes the intended reconciliation behavior.
 
-| Component | Owns |
-| --- | --- |
-| Git | Desired Compose file, explicitly managed non-secret configuration, and secret references |
-| Dependabot | Proposed dependency and image updates in Git |
-| Doco CD | Deploying the helper on Git changes and at a configured interval |
-| Reconciler | Comparing desired and actual state, applying scoped changes, and reporting verified convergence |
-| TrueNAS middleware | File operations through supported transfer endpoints, custom app registration, redeploy jobs, and managed container lifecycle |
-| External secret mechanism | Delivering and securing actual secret values on TrueNAS |
+## Reconciliation
 
-The helper does not need SSH, a Docker socket, Docker-in-Docker, a mounted TrueNAS dataset, Git credentials, or its own scheduler.
+- Validate the specific TrueNAS target, app name, destination paths, and ownership before writing. Reject unsafe paths, ambiguous existing apps or files, and unsupported operations. File transfer requires `FULL_ADMIN`, so the helper must enforce its own scope. A failed read or `ErrNotFound` alone doesn't prove that a path is absent or safe to overwrite.
+- Compare the desired files, app registration, and qualified runtime state. Distinguish intentionally stopped apps, one-shot services, and transient startup from actual drift.
+- Restore missing or modified managed files, create a missing app, or redeploy only when needed. Wait for native jobs and verify applied configuration and applicable runtime state. A converged app should be a no-op.
+- Prevent overlapping mutations of the same target. Track enough non-secret state to recover from interrupted or uncertain applies. Resolve pending jobs before repeating mutations, and record a revision as applied only after verification.
+- Honor a maintenance pause before new mutations. Report useful outcomes to stdout/stderr and return nonzero on failure. Never prune apps, delete data, or change unmanaged resources to recover.
 
-## Logical boundaries
+## Secrets
 
-- The runtime entry point loads explicit configuration and injected credentials, validates inputs, and honors maintenance pause.
-- The reconciliation workflow makes decisions using the desired files, observed state, and apply revision. It must not depend on middleware transport or container runtime internals.
-- The TrueNAS client owns authentication, versioned JSON-RPC over WebSocket, supported HTTPS file transfer, app queries and mutations, job handling, and error classification.
-- A state mechanism must retain enough non-secret applied revision and pending-operation information to recover from an interrupted or uncertain apply and prevent overlapping mutations against the same target. The mechanism and storage location must be validated during implementation.
-- Logging and exit status report outcomes without exposing sensitive configuration.
+Git contains references, not secret values. An external secret provider delivers secrets to TrueNAS. Inject helper credentials at runtime, verify TLS, and use the narrowest available app permissions with a separate transfer identity where possible.
 
-Exact package names, method payloads, privileges, and drift signals belong in implementation and verified API contract documentation. Do not turn unverified design assumptions into supported behavior.
+For external configuration or secret changes without a Git change, use a non-secret revision signal and confirm delivery before redeploying. Don't overwrite externally managed secret files or infer a rotation from a periodic invocation. Never log or persist secret values or raw secret hashes.
 
-## Safety boundary
+## Qualification
 
-Only the explicitly mapped app and positively identified managed files are eligible for reconciliation. Paths must be confined to the approved destination and safe against traversal, symlinks, or other aliasing. Refuse uncertain ownership, conflicting registration, unsafe or unsupported operations, and targets outside the mapping.
-
-An already-converged app must not be redeployed because the helper ran. A missing app is not authority to delete or recreate unrelated resources. App data and external secrets must not be automatically deleted or overwritten. Follow the [reconciliation contract](idempotency.md) for failure and retry behavior.
+Before claiming support, verify safe no-op runs, file and registration drift, partial runtime drift, failed or interrupted jobs, concurrency, maintenance pause, and secret-only changes on an authorized disposable app. Confirm that unmanaged apps and data remain untouched. Keep actual operating instructions with the runnable helper when it exists.
