@@ -1,0 +1,11 @@
+# Binaries
+/bin/
+/dist/
+
+# Local environment and secrets
+.env
+.env.*
+*.local
+
+# Editor/OS
+.DS_Store
