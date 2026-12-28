@@ -3,6 +3,9 @@ package reconcile
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -68,6 +71,42 @@ type Result struct {
 	FinalState truenas.AppEntryState
 }
 
+// stateFileSuffix is appended to the destination path to form the sidecar
+// apply-state file. The reconciler owns the sidecar; operators manage only the
+// Compose file itself.
+const stateFileSuffix = ".reconciler-state"
+
+// applyState is the durable record of the last reconcile pass over a target.
+// It stores a revision digest of the desired Compose bytes and whether an
+// apply is pending, so a later invocation can recover from a failed or
+// interrupted redeploy. The record never contains file content or secrets.
+type applyState struct {
+	// Revision is the hex sha256 digest of the desired Compose bytes whose
+	// apply was recorded.
+	Revision string `json:"revision"`
+	// Pending is true from before the first mutation of an apply pass until
+	// the pass has verified convergence. A pending record means the apply was
+	// interrupted or unverified and must be redone.
+	Pending bool `json:"pending"`
+}
+
+// revisionOf returns the revision digest recorded for a set of desired bytes.
+func revisionOf(desired []byte) string {
+	sum := sha256.Sum256(desired)
+	return hex.EncodeToString(sum[:])
+}
+
+// statePathOf returns the sidecar apply-state path for a target. It is derived
+// from the validated destination path, so it inherits the target's scope.
+func statePathOf(t Target) string {
+	return t.Path + stateFileSuffix
+}
+
+// encodeApplyState serializes a state record.
+func encodeApplyState(st applyState) ([]byte, error) {
+	return json.Marshal(st)
+}
+
 // Reconciler repairs one app target toward a read-only desired Compose file.
 // It is safe for concurrent use; reconciles for the same target are serialized
 // so overlapping mutations of one target cannot interleave.
@@ -115,9 +154,10 @@ func (r *Reconciler) lock(t Target) func() {
 }
 
 // Reconcile drives one app target toward the desired Compose file. It validates
-// the target, reads the actual file and app state, performs only the mutations
-// needed to converge, waits for each native job, and verifies the applied
-// result. The desired bytes are treated as strictly read-only.
+// the target, reads the actual file, apply state, and app state, performs only
+// the mutations needed to converge, waits for each native job, and verifies the
+// applied result before recording it. The desired bytes are treated as strictly
+// read-only.
 func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byte) (Result, error) {
 	if err := target.validate(r.opts); err != nil {
 		return Result{}, err
@@ -136,15 +176,38 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	}
 	needWrite := fileMissing || fileDrift
 
-	// 2. Determine the app registration.
+	// 2. Read the durable apply state. A missing record means this target has
+	// never been applied by the reconciler. An unparseable record cannot prove
+	// anything and is treated as an uncertain (pending) apply, because a prior
+	// pass may have been interrupted mid-write. Any other read failure is
+	// unknown and aborts.
+	rev := revisionOf(desired)
+	st, stateExists, err := r.readApplyState(ctx, target)
+	if err != nil {
+		return Result{}, err
+	}
+	// applied: a verified pass already recorded this exact revision. uncertain:
+	// a pending or corrupt record cannot prove convergence, so the apply must be
+	// redone. stale: a verified pass recorded a different revision, so the
+	// current bytes are not known to be applied.
+	applied := stateExists && !st.Pending && st.Revision == rev
+	uncertain := st.Pending
+	stale := stateExists && !st.Pending && st.Revision != rev
+
+	// 3. Determine the app registration.
 	app, err := r.client.FindAppByName(ctx, target.AppName)
 	if err != nil && !errors.Is(err, truenas.ErrNotFound) {
 		return Result{}, fmt.Errorf("reconcile: look up app %q: %w", target.AppName, err)
 	}
 
 	if app == nil {
-		// Missing registration: restore the file first so the include resolves
-		// at deploy time, then create the app with the external include.
+		// Missing registration: claim the apply, restore the file first so the
+		// include resolves at deploy time, then create the app with the external
+		// include. The create deploy applies the current bytes, so the applied
+		// record is written only after the create verifies and settles.
+		if err := r.writeApplyState(ctx, target, applyState{Revision: rev, Pending: true}); err != nil {
+			return Result{}, err
+		}
 		if needWrite {
 			if err := r.writeAndVerify(ctx, target, desired); err != nil {
 				return Result{}, err
@@ -156,12 +219,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 			return Result{}, err
 		}
 		res.Actions = append(res.Actions, Action{Kind: CreateAppAction, App: target.AppName, Path: target.Path})
+		if err := r.recordApplied(ctx, target, rev); err != nil {
+			return Result{}, err
+		}
 		res.Converged = true
 		res.FinalState = createdState
 		return res, nil
 	}
 
-	// 3. Existing app: resolve any transitional state left by an earlier
+	// 4. Existing app: resolve any transitional state left by an earlier
 	// interrupted run before deciding, so a pending deploy is not stacked on.
 	settled, err := r.settle(ctx, target.AppName)
 	if err != nil {
@@ -169,7 +235,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	}
 	res.FinalState = settled
 
-	// 4. Ownership: only reconcile an app that already references the declared
+	// 5. Ownership: only reconcile an app that already references the declared
 	// destination path. An app that exists but points elsewhere is ambiguous and
 	// is refused rather than taken over.
 	owned, err := r.owned(ctx, target)
@@ -180,7 +246,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 		return Result{}, fmt.Errorf("reconcile: app %q exists but does not reference destination %q; refusing to take over an ambiguous app", target.AppName, target.Path)
 	}
 
-	// 5. Repair file drift. A stopped app is left stopped: the restored file
+	// 6. A verified-applied revision with a converged file is a true no-op: no
+	// mutation and no state write.
+	if applied && !needWrite {
+		res.Converged = true
+		return res, nil
+	}
+
+	// 7. Apply pass. Claim the apply before the first mutation so an
+	// interruption after any mutation leaves a durable pending record that a
+	// later pass recovers from.
+	if err := r.writeApplyState(ctx, target, applyState{Revision: rev, Pending: true}); err != nil {
+		return Result{}, err
+	}
+
+	// 8. Repair file drift. A stopped app is left stopped: the restored file
 	// takes effect on its next start, and the reconciler never starts an app
 	// the operator intentionally stopped.
 	if needWrite {
@@ -188,20 +268,76 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 			return Result{}, err
 		}
 		res.Actions = append(res.Actions, Action{Kind: WriteFileAction, App: target.AppName, Path: target.Path})
+	}
 
-		if settled != truenas.AppStateStopped {
-			if err := r.redeployAndVerify(ctx, target); err != nil {
-				return Result{}, err
-			}
-			res.Actions = append(res.Actions, Action{Kind: RedeployAction, App: target.AppName, Path: target.Path})
-			if state, err := r.client.FindAppByName(ctx, target.AppName); err == nil {
-				res.FinalState = state.State
-			}
+	// 9. Redeploy so the app re-reads the include. It is required when the file
+	// changed in this pass or when the durable record shows the apply was not
+	// verified: a pending or stale record means a failed or interrupted redeploy
+	// must be retried even when the file bytes already converged. A converged
+	// target with no apply record is adopted by recording the revision without a
+	// redundant redeploy, because no mutation was ever claimed for it. A stopped
+	// app is never redeployed.
+	needRedeploy := needWrite || uncertain || stale
+	if needRedeploy && settled != truenas.AppStateStopped {
+		if err := r.redeployAndVerify(ctx, target); err != nil {
+			return Result{}, err
 		}
+		res.Actions = append(res.Actions, Action{Kind: RedeployAction, App: target.AppName, Path: target.Path})
+		if state, err := r.client.FindAppByName(ctx, target.AppName); err == nil {
+			res.FinalState = state.State
+		}
+	}
+
+	// 10. Record the revision as applied only after every mutation and job has
+	// completed and verified. A failure to record leaves the pending claim in
+	// place so the next pass retries instead of reporting a false no-op.
+	if err := r.recordApplied(ctx, target, rev); err != nil {
+		return Result{}, err
 	}
 
 	res.Converged = true
 	return res, nil
+}
+
+// readApplyState reads the target's durable apply-state record. It reports
+// whether a record exists; an unparseable record is returned as a pending apply
+// with an empty revision, because an interrupted state write cannot prove
+// convergence. Any other read failure is returned as an error.
+func (r *Reconciler) readApplyState(ctx context.Context, target Target) (applyState, bool, error) {
+	rc, err := r.client.ReadFile(ctx, statePathOf(target))
+	if err != nil {
+		if errors.Is(err, truenas.ErrNotFound) {
+			return applyState{}, false, nil
+		}
+		return applyState{}, false, fmt.Errorf("reconcile: read apply state %q: %w", statePathOf(target), err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		return applyState{}, false, fmt.Errorf("reconcile: read apply state %q: %w", statePathOf(target), err)
+	}
+	var st applyState
+	if err := json.Unmarshal(data, &st); err != nil {
+		// Corrupt or truncated record: treat as an uncertain apply so the next
+		// pass re-applies rather than trusting an unverifiable record.
+		return applyState{Pending: true}, true, nil
+	}
+	return st, true, nil
+}
+
+// writeApplyState writes the target's apply-state record and verifies it by
+// read-back, so a claimed apply survives an interruption.
+func (r *Reconciler) writeApplyState(ctx context.Context, target Target, st applyState) error {
+	data, err := encodeApplyState(st)
+	if err != nil {
+		return fmt.Errorf("reconcile: encode apply state: %w", err)
+	}
+	return r.writeVerified(ctx, statePathOf(target), data)
+}
+
+// recordApplied writes the final applied record for a verified revision.
+func (r *Reconciler) recordApplied(ctx context.Context, target Target, rev string) error {
+	return r.writeApplyState(ctx, target, applyState{Revision: rev})
 }
 
 // fileState reports whether the destination file is missing or differs from
@@ -224,27 +360,32 @@ func (r *Reconciler) fileState(ctx context.Context, path string, desired []byte)
 }
 
 // writeAndVerify writes the desired file and confirms the write landed by
-// reading it back. It returns the job handle so callers can record the action.
+// reading it back.
 func (r *Reconciler) writeAndVerify(ctx context.Context, target Target, desired []byte) error {
-	job, err := r.client.WriteFile(ctx, target.Path, bytes.NewReader(desired))
+	return r.writeVerified(ctx, target.Path, desired)
+}
+
+// writeVerified writes content to path, waits for the native job, and confirms
+// the bytes landed by reading them back rather than trusting the job result.
+func (r *Reconciler) writeVerified(ctx context.Context, path string, content []byte) error {
+	job, err := r.client.WriteFile(ctx, path, bytes.NewReader(content))
 	if err != nil {
-		return fmt.Errorf("reconcile: write destination %q: %w", target.Path, err)
+		return fmt.Errorf("reconcile: write %q: %w", path, err)
 	}
 	if err := r.client.WaitJob(ctx, job); err != nil {
-		return fmt.Errorf("reconcile: write destination %q: %w", target.Path, err)
+		return fmt.Errorf("reconcile: write %q: %w", path, err)
 	}
-	// Verify by reading the content back rather than trusting the job result.
-	rc, err := r.client.ReadFile(ctx, target.Path)
+	rc, err := r.client.ReadFile(ctx, path)
 	if err != nil {
-		return fmt.Errorf("reconcile: verify destination %q: %w", target.Path, err)
+		return fmt.Errorf("reconcile: verify %q: %w", path, err)
 	}
 	defer rc.Close()
 	actual, err := io.ReadAll(rc)
 	if err != nil {
-		return fmt.Errorf("reconcile: verify destination %q: %w", target.Path, err)
+		return fmt.Errorf("reconcile: verify %q: %w", path, err)
 	}
-	if !bytes.Equal(actual, desired) {
-		return fmt.Errorf("reconcile: destination %q did not converge after write", target.Path)
+	if !bytes.Equal(actual, content) {
+		return fmt.Errorf("reconcile: %q did not converge after write", path)
 	}
 	return nil
 }

@@ -12,8 +12,12 @@
 // intentionally stopped app, and never takes over an app that does not already
 // reference the declared destination path.
 //
-// The package is stateless across invocations by design: Doco CD schedules the
-// helper and TrueNAS owns durable state, so every run re-reads the file, app
-// registration, and app state from the middleware and converges from there.
+// Across invocations the reconciler keeps a small durable apply-state record in
+// a sidecar file next to the destination. Each apply pass claims the revision
+// as pending before its first mutation and records it as applied only after
+// every job has completed and the result verified, so a failed or interrupted
+// redeploy is retried by a later pass even when the file bytes already
+// converged, while a fully applied target stays a no-op. The record holds only
+// a revision digest and a pending flag, never file content or secrets.
 // See docs/architecture.md and docs/contract.md for the wider design.
 package reconcile

@@ -2,6 +2,7 @@ package reconcile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -44,8 +45,67 @@ func ownedFixture(t *testing.T) (*fakeClient, *Reconciler) {
 	return f, newTestReconciler(f)
 }
 
+// testTarget is the fixture target.
+func testTarget() Target {
+	return Target{AppName: testApp, Path: testPath}
+}
+
+// seedAppliedMarker installs an applied apply-state record for the target,
+// matching the bytes the fixture already converged on.
+func seedAppliedMarker(t *testing.T, f *fakeClient) {
+	t.Helper()
+	setStateRecord(t, f, testTarget(), applyState{Revision: revisionOf(testCompose)})
+}
+
+// seedPendingMarker installs a pending apply-state record for the target,
+// reproducing the durable residue of an interrupted or failed apply.
+func seedPendingMarker(t *testing.T, f *fakeClient) {
+	t.Helper()
+	setStateRecord(t, f, testTarget(), applyState{Revision: revisionOf(testCompose), Pending: true})
+}
+
+// setStateRecord installs an apply-state record for a target.
+func setStateRecord(t *testing.T, f *fakeClient, target Target, st applyState) {
+	t.Helper()
+	data, err := encodeApplyState(st)
+	if err != nil {
+		t.Fatalf("encode state record: %v", err)
+	}
+	f.setFile(statePathOf(target), data)
+}
+
+// readStateRecord returns the durable apply-state record for a target.
+func readStateRecord(t *testing.T, f *fakeClient, target Target) (applyState, bool) {
+	t.Helper()
+	content, ok := f.files[statePathOf(target)]
+	if !ok {
+		return applyState{}, false
+	}
+	var st applyState
+	if err := json.Unmarshal(content, &st); err != nil {
+		t.Fatalf("state record %q is not valid JSON: %v", content, err)
+	}
+	return st, true
+}
+
+// assertNoAppMutation fails the test if any app or destination-file mutation
+// call was recorded. Apply-state writes are bookkeeping, not mutations.
+func assertNoAppMutation(t *testing.T, f *fakeClient) {
+	t.Helper()
+	statePath := statePathOf(Target{AppName: testApp, Path: testPath})
+	for _, c := range f.callList() {
+		if strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+			t.Errorf("unexpected app mutation call %q", c)
+		}
+		if strings.HasPrefix(c, "WriteFile:") && c != "WriteFile:"+statePath {
+			t.Errorf("unexpected write call %q", c)
+		}
+	}
+}
+
 func TestReconcileNoOpWhenConverged(t *testing.T) {
 	f, rec := ownedFixture(t)
+	seedAppliedMarker(t, f)
 	desired := append([]byte(nil), testCompose...)
 
 	res, err := rec.Reconcile(context.Background(), Target{AppName: testApp, Path: testPath}, desired)
@@ -58,6 +118,7 @@ func TestReconcileNoOpWhenConverged(t *testing.T) {
 	if len(res.Actions) != 0 {
 		t.Errorf("Actions = %v, want none", res.Actions)
 	}
+	// A true no-op writes nothing at all, apply state included.
 	for _, c := range f.callList() {
 		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("unexpected mutation call %q on converged target", c)
@@ -209,6 +270,219 @@ func TestReconcileRetryIsIdempotent(t *testing.T) {
 	}
 	if string(f.files[testPath]) != string(testCompose) {
 		t.Error("retry changed the converged file")
+	}
+}
+
+func TestReconcileFailedRedeployRetriedAcrossInvocations(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.setFile(testPath, []byte("services:\n  web:\n    image: nginx:old\n"))
+	f.failRedeploy = true
+
+	first, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected error on failed redeploy")
+	}
+	if first.Converged {
+		t.Error("Converged = true despite failed redeploy")
+	}
+	// The file write landed but the apply was never recorded: the durable state
+	// must hold a pending claim for the current revision.
+	if string(f.files[testPath]) != string(testCompose) {
+		t.Fatal("file write was not applied before the failed redeploy")
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok {
+		t.Fatal("no apply-state record after failed redeploy")
+	}
+	if !st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v, want pending claim for the current revision", st)
+	}
+
+	// A fresh reconciler (a new process) must retry the redeploy on the next
+	// invocation even though the file bytes already converged.
+	f.failRedeploy = false
+	rec2 := newTestReconciler(f)
+	second, err := rec2.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if !second.Converged {
+		t.Error("second Converged = false, want true")
+	}
+	want := []Action{{Kind: RedeployAction, App: testApp, Path: testPath}}
+	if !equalActions(second.Actions, want) {
+		t.Errorf("second Actions = %v, want redeploy only", second.Actions)
+	}
+	st, ok = readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record for the current revision", st, ok)
+	}
+}
+
+func TestReconcileInterruptionAfterFileWriteRecovers(t *testing.T) {
+	f, _ := ownedFixture(t)
+	// Durable residue of a pass interrupted after the file write but before the
+	// redeploy: converged bytes and a pending claim, and nothing else.
+	f.setFile(testPath, testCompose)
+	seedPendingMarker(t, f)
+
+	rec := newTestReconciler(f)
+	res, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.Converged {
+		t.Error("Converged = false, want true")
+	}
+	// The interrupted redeploy is completed; the converged file is not rewritten.
+	want := []Action{{Kind: RedeployAction, App: testApp, Path: testPath}}
+	if !equalActions(res.Actions, want) {
+		t.Errorf("Actions = %v, want redeploy only", res.Actions)
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record", st, ok)
+	}
+}
+
+func TestReconcileFirstRunAdoptsConvergedTarget(t *testing.T) {
+	f, rec := ownedFixture(t)
+	// No apply-state record: the first pass over an already-converged, owned
+	// target adopts it by recording the revision without mutating the app.
+
+	res, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.Converged {
+		t.Error("Converged = false, want true")
+	}
+	if len(res.Actions) != 0 {
+		t.Errorf("Actions = %v, want no mutations on adoption", res.Actions)
+	}
+	assertNoAppMutation(t, f)
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record", st, ok)
+	}
+
+	// The second invocation is a true no-op: no calls of any kind beyond reads.
+	before := len(f.callList())
+	res2, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if len(res2.Actions) != 0 {
+		t.Errorf("second Actions = %v, want no-op after adoption", res2.Actions)
+	}
+	for _, c := range f.callList()[before:] {
+		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+			t.Errorf("unexpected call %q on no-op after adoption", c)
+		}
+	}
+}
+
+func TestReconcileCorruptStateReapplies(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.setFile(testPath, testCompose)
+	// A truncated or corrupt record cannot prove convergence.
+	f.setFile(statePathOf(testTarget()), []byte(`{"revision":"abc`))
+
+	res, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.Converged {
+		t.Error("Converged = false, want true")
+	}
+	// Uncertain state forces a redeploy even with converged bytes, and the
+	// record is rewritten as applied.
+	want := []Action{{Kind: RedeployAction, App: testApp, Path: testPath}}
+	if !equalActions(res.Actions, want) {
+		t.Errorf("Actions = %v, want redeploy only", res.Actions)
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record", st, ok)
+	}
+}
+
+func TestReconcilePendingClaimWrittenBeforeMutation(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.setFile(testPath, []byte("stale"))
+
+	_, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	// The first write of the pass must be the pending claim on the state
+	// sidecar, before any destination-file write or app mutation, so an
+	// interruption after any mutation leaves a durable record.
+	statePath := statePathOf(testTarget())
+	claimIdx, fileWriteIdx, redeployIdx := -1, -1, -1
+	for i, c := range f.callList() {
+		if claimIdx < 0 && c == "WriteFile:"+statePath {
+			claimIdx = i
+		}
+		if fileWriteIdx < 0 && c == "WriteFile:"+testPath {
+			fileWriteIdx = i
+		}
+		if redeployIdx < 0 && strings.HasPrefix(c, "RedeployApp:") {
+			redeployIdx = i
+		}
+	}
+	if claimIdx < 0 {
+		t.Fatal("no pending state claim was written")
+	}
+	if fileWriteIdx <= claimIdx {
+		t.Errorf("destination write at %d does not follow the claim at %d", fileWriteIdx, claimIdx)
+	}
+	if redeployIdx <= claimIdx {
+		t.Errorf("redeploy at %d does not follow the claim at %d", redeployIdx, claimIdx)
+	}
+}
+
+func TestReconcileCreateDeployFailureIsRetried(t *testing.T) {
+	f, rec := ownedFixture(t)
+	delete(f.apps, testApp)
+	f.failCreateAfterWrite = true
+
+	first, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected error on failed create deploy")
+	}
+	if first.Converged {
+		t.Error("Converged = true despite failed create")
+	}
+	// The registration exists but the deploy failed: the durable state must be
+	// a pending claim so the next pass retries instead of adopting.
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || !st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want pending claim for the current revision", st, ok)
+	}
+
+	// The failed deploy leaves the app in a settled-but-broken state; a fresh
+	// reconciler must redeploy the owned app rather than create a duplicate.
+	f.mu.Lock()
+	f.apps[testApp].state = truenas.AppStateCrashed
+	f.mu.Unlock()
+	f.failCreateAfterWrite = false
+
+	rec2 := newTestReconciler(f)
+	second, err := rec2.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if !second.Converged {
+		t.Error("second Converged = false, want true")
+	}
+	want := []Action{{Kind: RedeployAction, App: testApp, Path: testPath}}
+	if !equalActions(second.Actions, want) {
+		t.Errorf("second Actions = %v, want redeploy only", second.Actions)
+	}
+	st, ok = readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record", st, ok)
 	}
 }
 

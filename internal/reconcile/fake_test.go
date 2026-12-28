@@ -35,6 +35,11 @@ type fakeClient struct {
 	failRedeploy    bool
 	readBackDiffers bool
 
+	// failCreateAfterWrite registers the app as created but returns a failed
+	// create job, reproducing a partial apply: the registration exists but the
+	// deploy never succeeded.
+	failCreateAfterWrite bool
+
 	// createState and redeployState set the app state applied on success.
 	createState   truenas.AppEntryState
 	redeployState truenas.AppEntryState
@@ -194,6 +199,15 @@ func (f *fakeClient) CreateApp(ctx context.Context, req truenas.CreateAppRequest
 		return f.newJob(truenas.JobFailed, "create failed"), nil
 	}
 	f.mu.Lock()
+	if f.failCreateAfterWrite {
+		inc := make([]any, 0, len(req.Include))
+		for _, p := range req.Include {
+			inc = append(inc, p)
+		}
+		f.apps[req.Name] = &fakeApp{state: truenas.AppStateDeploying, config: map[string]any{"custom_compose_config": map[string]any{"include": inc}}}
+		f.mu.Unlock()
+		return f.newJob(truenas.JobFailed, "create deploy failed"), nil
+	}
 	cfg := map[string]any{}
 	for k, v := range req.ComposeConfig {
 		cfg[k] = v
