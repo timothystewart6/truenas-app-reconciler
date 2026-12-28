@@ -9,8 +9,13 @@
 // The reconciler only ever restores the managed destination file, creates a
 // missing custom app with an external Compose include, and redeploys an owned
 // app after a file change. It never deletes apps or data, never starts an
-// intentionally stopped app, and never takes over an app that does not already
-// reference the declared destination path.
+// intentionally stopped app, and never takes over an app whose Compose include
+// does not already reference the declared destination path. Ownership is a
+// bounded check of that include field, so a path appearing only elsewhere in
+// the config cannot cause a false-positive takeover. Reconciles that share an
+// app name or a destination path are serialized within a process; cross-process
+// exclusion is the caller's scheduling guarantee, because the middleware
+// exposes no atomic lock primitive.
 //
 // Across invocations the reconciler keeps a small durable apply-state record in
 // a sidecar file next to the destination. Each apply pass claims the revision

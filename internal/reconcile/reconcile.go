@@ -108,14 +108,16 @@ func encodeApplyState(st applyState) ([]byte, error) {
 }
 
 // Reconciler repairs one app target toward a read-only desired Compose file.
-// It is safe for concurrent use; reconciles for the same target are serialized
-// so overlapping mutations of one target cannot interleave.
+// It is safe for concurrent use; reconciles whose app name or destination path
+// overlap are serialized so their mutations of one app or one file cannot
+// interleave, while targets that share neither run in parallel.
 type Reconciler struct {
 	client AppClient
 	opts   Options
 
-	mu    sync.Mutex
-	locks map[string]*sync.Mutex
+	mu        sync.Mutex
+	appLocks  map[string]*sync.Mutex
+	pathLocks map[string]*sync.Mutex
 }
 
 // New returns a Reconciler backed by client. The client is used as-is; its
@@ -128,25 +130,38 @@ func New(client AppClient, opts Options) *Reconciler {
 		opts.PollInterval = DefaultPollInterval
 	}
 	return &Reconciler{
-		client: client,
-		opts:   opts,
-		locks:  map[string]*sync.Mutex{},
+		client:    client,
+		opts:      opts,
+		appLocks:  map[string]*sync.Mutex{},
+		pathLocks: map[string]*sync.Mutex{},
 	}
 }
 
-// targetKey returns the lock key for a target.
-func targetKey(t Target) string {
-	return t.AppName + "\x00" + t.Path
+// lockExclusive acquires the exclusion locks for a target and returns their
+// release function. Two targets conflict when they share an app name (their
+// create, redeploy, and settle all act on one app) or a destination path (their
+// file and state writes and the state they read all act on one file and its
+// sidecar). It acquires the app lock before the destination lock in a fixed
+// order, so conflicting targets serialize, targets that share neither run in
+// parallel, and no lock cycle can form. The locks bound in-process concurrency
+// only; cross-process exclusion is the caller's scheduling guarantee, because
+// the middleware exposes no exclusive-create or compare-and-swap primitive.
+func (r *Reconciler) lockExclusive(t Target) func() {
+	releaseApp := r.acquireKey(r.appLocks, t.AppName)
+	releasePath := r.acquireKey(r.pathLocks, t.Path)
+	return func() {
+		releasePath()
+		releaseApp()
+	}
 }
 
-// lock acquires the per-target mutex and returns its release function.
-func (r *Reconciler) lock(t Target) func() {
-	key := targetKey(t)
+// acquireKey returns the release function for the per-key mutex.
+func (r *Reconciler) acquireKey(locks map[string]*sync.Mutex, key string) func() {
 	r.mu.Lock()
-	mu, ok := r.locks[key]
+	mu, ok := locks[key]
 	if !ok {
 		mu = &sync.Mutex{}
-		r.locks[key] = mu
+		locks[key] = mu
 	}
 	r.mu.Unlock()
 	mu.Lock()
@@ -162,7 +177,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	if err := target.validate(r.opts); err != nil {
 		return Result{}, err
 	}
-	release := r.lock(target)
+	release := r.lockExclusive(target)
 	defer release()
 
 	res := Result{}
@@ -479,44 +494,48 @@ func (r *Reconciler) owned(ctx context.Context, target Target) (bool, error) {
 	return configReferencesPath(cfg, target.Path), nil
 }
 
-// configReferencesPath reports whether a stored app config references the given
-// path. It checks the standard custom_compose_config.include location first and
-// falls back to a scan for the path as a complete string value anywhere in the
-// config, so an ownership signal is not missed when the config is stored under
-// a different key. The exact app.config shape is source-derived; live
-// qualification confirms it.
+// configReferencesPath reports whether a stored app config's Compose include
+// references the given destination path. It is bounded to the
+// custom_compose_config.include field the reconciler sets when it creates an
+// app, so a path that merely appears elsewhere in the config (a label, an
+// environment value, a volume, a comment) is not mistaken for an include and
+// cannot cause a false-positive takeover. A config that does not reference the
+// destination through its include field is not owned, and the reconciler
+// refuses it as ambiguous. The include is matched as a complete,
+// canonicalized dataset path. The exact app.config shape is source-derived
+// and is subject to live qualification; a shape mismatch fails safe by
+// refusing the app rather than taking it over.
 func configReferencesPath(cfg map[string]any, target string) bool {
-	if v, ok := cfg["custom_compose_config"]; ok {
-		if m, ok := v.(map[string]any); ok {
-			if include, ok := m["include"]; ok {
-				if list, ok := include.([]any); ok {
-					for _, item := range list {
-						if s, ok := item.(string); ok && pathsEqual(s, target) {
-							return true
-						}
-					}
-				}
-			}
-		}
+	v, ok := cfg["custom_compose_config"]
+	if !ok {
+		return false
 	}
-	return configContainsPath(cfg, target)
+	m, ok := v.(map[string]any)
+	if !ok {
+		return false
+	}
+	include, ok := m["include"]
+	if !ok {
+		return false
+	}
+	return includeReferencesPath(include, target)
 }
 
-// configContainsPath scans a decoded config for the target path as a complete
-// string value.
-func configContainsPath(v any, target string) bool {
-	switch node := v.(type) {
-	case string:
-		return pathsEqual(node, target)
-	case map[string]any:
-		for _, child := range node {
-			if configContainsPath(child, target) {
+// includeReferencesPath reports whether a Compose include value references the
+// destination path. The include is a list of dataset paths, matched as
+// complete canonicalized paths. Both the []any shape produced by JSON decoding
+// and a native []string shape are accepted.
+func includeReferencesPath(include any, target string) bool {
+	switch list := include.(type) {
+	case []any:
+		for _, item := range list {
+			if s, ok := item.(string); ok && pathsEqual(s, target) {
 				return true
 			}
 		}
-	case []any:
-		for _, child := range node {
-			if configContainsPath(child, target) {
+	case []string:
+		for _, s := range list {
+			if pathsEqual(s, target) {
 				return true
 			}
 		}

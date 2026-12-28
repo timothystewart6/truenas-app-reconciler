@@ -533,6 +533,170 @@ func TestReconcileAmbiguousAppRefused(t *testing.T) {
 	}
 }
 
+func TestConfigReferencesPath(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  map[string]any
+		want bool
+	}{
+		{"include as decoded any list", map[string]any{"custom_compose_config": map[string]any{"include": []any{testPath}}}, true},
+		{"include as native string list", map[string]any{"custom_compose_config": map[string]any{"include": []string{testPath}}}, true},
+		{"include list with multiple paths", map[string]any{"custom_compose_config": map[string]any{"include": []any{"/mnt/pool/apps/other/compose.yml", testPath}}}, true},
+		{"include canonicalizes to destination", map[string]any{"custom_compose_config": map[string]any{"include": []any{"/mnt/pool/apps/mytool/../mytool/docker-compose.yml"}}}, true},
+		{"include references a different path", map[string]any{"custom_compose_config": map[string]any{"include": []any{"/mnt/pool/apps/other/compose.yml"}}}, false},
+		{"include is a substring not equal to destination", map[string]any{"custom_compose_config": map[string]any{"include": []any{testPath + ".bak"}}}, false},
+		{"config has no include", map[string]any{"custom_compose_config": map[string]any{"services": map[string]any{}}}, false},
+		{"destination appears only in a label", map[string]any{"custom_compose_config": map[string]any{"services": map[string]any{}}, "labels": map[string]any{"com.example.path": testPath}}, false},
+		{"destination appears only as a top-level string", map[string]any{"description": testPath}, false},
+		{"custom_compose_config is not a map", map[string]any{"custom_compose_config": "not-a-map"}, false},
+		{"empty config", map[string]any{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := configReferencesPath(tc.cfg, testPath); got != tc.want {
+				t.Errorf("configReferencesPath = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcileFalsePositiveConfigRefused(t *testing.T) {
+	f, rec := ownedFixture(t)
+	// The destination path appears in the config only as a label value, while
+	// the actual include points at a different file. A recursive string match
+	// would treat this app as owned; the bounded include check must not.
+	f.mu.Lock()
+	f.apps[testApp].config = map[string]any{
+		"custom_compose_config": map[string]any{
+			"include":  []any{"/mnt/pool/apps/other/docker-compose.yml"},
+			"services": map[string]any{},
+		},
+		"labels": map[string]any{"com.example.destination": testPath},
+	}
+	f.mu.Unlock()
+	f.setFile(testPath, []byte("stale"))
+
+	_, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected refusal: the destination is not in the app's include field")
+	}
+	if !strings.Contains(err.Error(), "ambiguous") {
+		t.Errorf("error = %v, want ambiguous-app refusal", err)
+	}
+	for _, c := range f.callList() {
+		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+			t.Errorf("false-positive config was mutated: %q", c)
+		}
+	}
+	if string(f.files[testPath]) == string(testCompose) {
+		t.Error("file was overwritten despite refusal")
+	}
+}
+
+func TestReconcileSameAppAliasSerialized(t *testing.T) {
+	// Two targets that share an app name but use different destinations both
+	// act on the same app, so their mutations must not interleave.
+	f := newFakeClient()
+	pathA := "/mnt/pool/apps/mytool/a.yml"
+	pathB := "/mnt/pool/apps/mytool/b.yml"
+	f.addApp(testApp, truenas.AppStateRunning, map[string]any{
+		"custom_compose_config": map[string]any{
+			"include":  []any{pathA, pathB},
+			"services": map[string]any{},
+		},
+	})
+	f.setFile(pathA, []byte("stale-a"))
+	f.setFile(pathB, []byte("stale-b"))
+	f.gate = make(chan struct{})
+	f.gateArrived = make(chan struct{}, 1)
+	rec := newTestReconciler(f)
+
+	targetA := Target{AppName: testApp, Path: pathA}
+	targetB := Target{AppName: testApp, Path: pathB}
+	var wg sync.WaitGroup
+	var errA, errB error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errA = rec.Reconcile(context.Background(), targetA, testCompose)
+	}()
+	select {
+	case <-f.gateArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first reconcile never reached a gated mutation")
+	}
+	callsBefore := len(f.callList())
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errB = rec.Reconcile(context.Background(), targetB, testCompose)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if got := len(f.callList()); got != callsBefore {
+		t.Errorf("same-app alias made %d calls while the app lock was held", got-callsBefore)
+	}
+	close(f.gate)
+	wg.Wait()
+	if errA != nil {
+		t.Fatalf("reconcile A: %v", errA)
+	}
+	if errB != nil {
+		t.Fatalf("reconcile B: %v", errB)
+	}
+}
+
+func TestReconcileSameDestinationAliasSerialized(t *testing.T) {
+	// Two different apps that include the same destination file both act on
+	// that file, so their mutations must not interleave.
+	f := newFakeClient()
+	shared := "/mnt/pool/apps/shared/compose.yml"
+	f.addApp("app-one", truenas.AppStateRunning, map[string]any{
+		"custom_compose_config": map[string]any{"include": []any{shared}, "services": map[string]any{}},
+	})
+	f.addApp("app-two", truenas.AppStateRunning, map[string]any{
+		"custom_compose_config": map[string]any{"include": []any{shared}, "services": map[string]any{}},
+	})
+	f.setFile(shared, []byte("stale"))
+	f.gate = make(chan struct{})
+	f.gateArrived = make(chan struct{}, 1)
+	rec := newTestReconciler(f)
+
+	targetOne := Target{AppName: "app-one", Path: shared}
+	targetTwo := Target{AppName: "app-two", Path: shared}
+	var wg sync.WaitGroup
+	var errOne, errTwo error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errOne = rec.Reconcile(context.Background(), targetOne, testCompose)
+	}()
+	select {
+	case <-f.gateArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first reconcile never reached a gated mutation")
+	}
+	callsBefore := len(f.callList())
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, errTwo = rec.Reconcile(context.Background(), targetTwo, testCompose)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	if got := len(f.callList()); got != callsBefore {
+		t.Errorf("same-destination alias made %d calls while the destination lock was held", got-callsBefore)
+	}
+	close(f.gate)
+	wg.Wait()
+	if errOne != nil {
+		t.Fatalf("reconcile one: %v", errOne)
+	}
+	if errTwo != nil {
+		t.Fatalf("reconcile two: %v", errTwo)
+	}
+}
+
 func TestReconcileReadErrorAborts(t *testing.T) {
 	f, rec := ownedFixture(t)
 	permErr := errors.New("permission denied")
