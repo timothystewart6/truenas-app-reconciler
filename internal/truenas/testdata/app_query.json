@@ -2,17 +2,16 @@
   {
     "name": "reconciler-test",
     "state": "RUNNING",
-    "active_workloads": [
-      {
-        "container_details": [
-          {"id": "abc123", "service_name": "web", "image": "nginx:alpine", "state": "running"}
-        ]
-      }
-    ]
+    "active_workloads": {
+      "containers": 1,
+      "container_details": [
+        {"id": "abc123", "service_name": "web", "image": "nginx:alpine", "state": "running"}
+      ]
+    }
   },
   {
     "name": "other-app",
     "state": "STOPPED",
-    "active_workloads": []
+    "active_workloads": {"containers": 0, "container_details": []}
   }
 ]

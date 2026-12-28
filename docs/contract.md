@@ -2,10 +2,11 @@
 
 Target: TrueNAS SCALE 25.10 (Goldeye). Source-verified against pinned upstream
 tags TS-25.10.10 in `truenas/middleware` and `truenas/webui`, plus
-`tns-project/api_client` commit 7c60e7b. Nothing in this document has been run
-against a live system yet; items marked LIVE-VERIFY need a disposable target
-and an approved identity. Full sanitized evidence with source links lives in
-the private Kaneo TAR-1 task.
+`tns-project/api_client` commit 7c60e7b. Part of the contract has been
+confirmed against a live SCALE 25.10.5 (API schema v25.10.5) target under
+strict TLS with read-only and disposable-app qualifications; items still
+marked LIVE-VERIFY await their own evidence. Full sanitized evidence with
+source links lives in the private Kaneo TAR-1 task.
 
 ## Endpoint and protocol
 
@@ -111,19 +112,31 @@ listing needs CATALOG_READ.
   compose down, start is compose up --force-recreate.
 - `app.delete` exists upstream but is deliberately not exposed by this
   client: the reconciler never prunes apps.
-- Read side under APPS_READ: `app.query` (filterable; this client queries
-  unfiltered and matches client-side until the filter syntax is verified),
-  `app.config [app_name]` returning the full config dict, and
-  `app.container_ids [app_name, {alive_only:...}]`.
+- Read side under APPS_READ: `app.query`, `app.config [app_name]` returning
+  the full config dict, and `app.container_ids [app_name, {alive_only:...}]`.
+- `app.query` takes `[filters, options]` positionally (QueryArgs: filters,
+  options); a filter is a `[field, op, value]` triple and one filters
+  argument is live-verified as `app.query([["name", "=", "app"]])`. This
+  client uses a server-side exact-name filter for `FindAppByName` so the
+  lookup does not depend on the full-list response size, and `Apps` fetches
+  bounded pages via the supported `limit`/`offset` options (page size 20,
+  looped until exhausted, no silent truncation). Both carry a `select`
+  projection of the native fields the client models (name, state,
+  active_workloads) to keep responses far below the WebSocket message bound;
+  an unfiltered query on a populated system exceeded that bound before this
+  was fixed.
 - Catalog listing is `app.available` and `app.latest` (CATALOG_READ), which
   replace the old `available_apps`.
 
 ### App and container state
 
 - AppEntry states: CRASHED, DEPLOYING, RUNNING, STOPPED, STOPPING.
-- `app.query` entries carry `active_workloads[].container_details` with
-  per-container {id, service_name, image, state, ...}; container states are
-  crashed, created, exited, running, starting.
+- The pinned TS-25.10.10 AppEntry models `active_workloads` as an object
+  (AppActiveWorkloads: containers, used_ports, used_host_ips,
+  container_details, volumes, images, networks), not an array. This client
+  models `container_details` per container as {id, service_name, image,
+  state} and ignores the other native fields; container states are crashed,
+  created, exited, running, starting.
 - `app.container_ids` returns a dict keyed by Docker container ID with
   {id, service_name, image, state}. The `alive_only` option defaults to true,
   so only RUNNING containers come back by default. Pass `{alive_only: false}`
@@ -136,17 +149,15 @@ listing needs CATALOG_READ.
   API. TAR-3 health semantics need an API-based mechanism or an operator
   decision. An SSH-based health helper is excluded for this campaign.
 
-### External compose includes (LIVE-VERIFY)
+### External compose includes (live-verified)
 
 - The team home-ops pattern creates the app with a config that includes an
   external dataset file, e.g. `custom_compose_config
   {"include":["<abs dataset path>"],"services":{}}`.
 - Source-verified chain: the config is stored, rendered via yaml dump to
   `docker-compose.yaml` under the installed app directory, and re-parsed by
-  docker compose on every up and redeploy. Since compose_action runs a fresh
-  `docker compose up` each time, the include file should be re-read on
-  redeploy. This is inference from source and engine semantics, not yet
-  observed live.
+  docker compose on every up and redeploy. Confirmed live: redeploy on a
+  disposable app re-read the external include file after it changed.
 - `app.redeploy` does not accept a new config and does not read arbitrary
   dataset files as the app config.
 
@@ -252,27 +263,30 @@ shutdown ordering does not need to cancel waits.
 
 - Unit tests in `internal/truenas` exercise the contract with an httptest
   WebSocket mock server and JSON fixtures in `testdata/`: login SUCCESS and
-  AUTH_ERR, version, app query/find, container_ids with alive_only, create
-  payload shape and mutual exclusion, update/redeploy string-name identity,
-  job polling to terminal state (including reproduction of the legacy
-  core.job_wait wrapper trap, which the client must never call), identity-
-  aware job routing, context cancellation vs abort, multipart upload with
-  transfer identity, download read flow and missing-file mapping, the pinned
-  `/api/v25.10.5` route, in-flight connection failure wrapping, error
-  mapping, concurrent call correlation, and close semantics.
-- No live system actions have been performed. Live verification against a
-  disposable SCALE 25.10 target is pending an approved target and a fresh
-  scoped plus transfer identity.
+  AUTH_ERR, version, app query/find with the server-side exact-name filter
+  and bounded pagination, container_ids with alive_only, create payload
+  shape and mutual exclusion, update/redeploy string-name identity and the
+  direct app.update payload shape, job polling to terminal state (including
+  reproduction of the legacy core.job_wait wrapper trap, which the client
+  must never call), identity-aware job routing, context cancellation vs
+  abort, multipart upload with transfer identity, download read flow and
+  missing-file mapping, the pinned `/api/v25.10.5` route, in-flight
+  connection failure wrapping, error mapping, concurrent call correlation,
+  and close semantics.
+- Live qualification has confirmed against a real SCALE 25.10.5 target over
+  strict TLS: HTTPS file transfer, external compose include transfer and
+  redeploy re-read, and the direct app.update payload. The read-only
+  app-query lookup/list retest runs at the exact candidate revision; the
+  remaining LIVE-VERIFY items above await their own evidence.
 
 ## Open items (LIVE-VERIFY)
 
-1. Whether redeploy or update actually re-reads external include files
-   (expected yes from compose semantics).
-2. Whether `app.update` on a STOPPED app leaves the config changed without
+1. Whether `app.update` on a STOPPED app leaves the config changed without
    redeploying (expected from trigger_compose logic).
-3. Exact job payload shape and timing under legacy_jobs=true.
-4. Upload behavior under real middleware job size handling.
-5. Whether a scoped account can write files through any supported non-
+2. Exact job payload shape and timing under legacy_jobs=true.
+3. Upload behavior under real middleware job size handling.
+4. Whether a scoped account can write files through any supported non-
    FULL_ADMIN path (source review says no).
-6. Exact AppEntry field names from `app.query` (the client maps the app
-   identity to `name`); fixtures assume the source-informed shape.
+5. Confirming the pinned AppEntry modeling live (the client models the
+   active_workloads object shape from TS-25.10.10 source; the read-only
+   query retest at the exact candidate revision covers this).

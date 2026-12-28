@@ -111,8 +111,86 @@ func TestAppsQueryAndFind(t *testing.T) {
 	if app.State != AppStateRunning {
 		t.Fatalf("state = %q", app.State)
 	}
+	// The pinned AppEntry models active_workloads as an object carrying
+	// container_details, not an array.
+	if app.Workloads.Containers != 1 {
+		t.Fatalf("containers = %d", app.Workloads.Containers)
+	}
+	if len(app.Workloads.ContainerDetails) != 1 || app.Workloads.ContainerDetails[0].ID != "abc123" {
+		t.Fatalf("container details = %+v", app.Workloads.ContainerDetails)
+	}
 	if _, err := c.FindAppByName(context.Background(), "missing"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestFindAppByNameServerSideLookup(t *testing.T) {
+	srv := newSpyServer(t)
+	c, _ := New(testConfig(t, srv.mockServer))
+	defer c.Close()
+
+	if _, err := c.FindAppByName(context.Background(), "reconciler-test"); err != nil {
+		t.Fatal(err)
+	}
+	// One filters argument with one [field, op, value] triple, per the live
+	// wire evidence; no full-list fetch.
+	filters := srv.lastAppQueryFilters()
+	if len(filters) != 1 {
+		t.Fatalf("filters = %v, want exactly one clause", filters)
+	}
+	clause, ok := filters[0].([]any)
+	if !ok || len(clause) != 3 || clause[0] != "name" || clause[1] != "=" || clause[2] != "reconciler-test" {
+		t.Fatalf("filters = %v, want [[\"name\",\"=\",\"reconciler-test\"]]", filters)
+	}
+	opts := srv.lastAppQueryOptions()
+	rawSel, ok := opts["select"].([]any)
+	if !ok {
+		t.Fatalf("select option = %v", opts["select"])
+	}
+	want := map[string]bool{"name": true, "state": true, "active_workloads": true}
+	for _, f := range rawSel {
+		f, _ := f.(string)
+		delete(want, f)
+	}
+	if len(want) != 0 || len(rawSel) != 3 {
+		t.Fatalf("select = %v, want exactly name/state/active_workloads", rawSel)
+	}
+	if n := len(srv.appQueryOffsetsSeen()); n != 1 {
+		t.Fatalf("app.query calls = %d, want 1", n)
+	}
+}
+
+func TestAppsPaginationBounded(t *testing.T) {
+	srv := newMockServer(t)
+	srv.setApps(45)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	apps, err := c.Apps(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(apps) != 45 {
+		t.Fatalf("apps = %d, want 45", len(apps))
+	}
+	seen := apps[0].Name
+	if seen != "reconciler-app-000" {
+		t.Fatalf("first app = %q", seen)
+	}
+	if last := apps[44].Name; last != "reconciler-app-044" {
+		t.Fatalf("last app = %q", last)
+	}
+	// Page size 20: offsets 0, 20, 40; the final short page ends the loop
+	// without a silent truncation.
+	offsets := srv.appQueryOffsetsSeen()
+	wantOffsets := []int{0, 20, 40}
+	if len(offsets) != len(wantOffsets) {
+		t.Fatalf("offsets = %v, want %v", offsets, wantOffsets)
+	}
+	for i := range offsets {
+		if offsets[i] != wantOffsets[i] {
+			t.Fatalf("offsets = %v, want %v", offsets, wantOffsets)
+		}
 	}
 }
 

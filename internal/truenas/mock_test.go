@@ -3,6 +3,7 @@ package truenas
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -54,6 +55,11 @@ type mockServer struct {
 
 	dispatchFn func(req *rpcRequest) (*rpcResponse, bool)
 
+	// appRows is the app.query table honored by the mock; appQueryOffsets
+	// records the offset option seen on each app.query call.
+	appRows         []map[string]any
+	appQueryOffsets []int
+
 	fixtures map[string]json.RawMessage
 }
 
@@ -79,6 +85,9 @@ func newMockServer(t *testing.T) *mockServer {
 			t.Fatalf("read fixture %s: %v", name, err)
 		}
 		m.fixtures[name] = data
+	}
+	if err := json.Unmarshal(m.fixtures["app_query.json"], &m.appRows); err != nil {
+		t.Fatalf("decode app_query fixture: %v", err)
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/current", m.handleWS)
@@ -209,7 +218,7 @@ func (m *mockServer) dispatch(req *rpcRequest) (*rpcResponse, bool) {
 	case "core.ping":
 		return success(req.ID, json.RawMessage(`"pong"`)), true
 	case "app.query":
-		return success(req.ID, m.fixtures["app_query.json"]), true
+		return success(req.ID, m.appsResult(req)), true
 	case "app.container_ids":
 		return success(req.ID, m.fixtures["container_ids.json"]), true
 	case "app.create", "app.update", "app.redeploy", "app.start", "app.stop":
@@ -273,6 +282,86 @@ func (m *mockServer) jobsResult(req *rpcRequest) json.RawMessage {
 	return data
 }
 
+// appsResult answers app.query from the app table, honoring the supported
+// filter shape (one filters argument with [field, op, value] triples) and
+// the select/offset/limit query options. Recorded offsets let tests assert
+// pagination without silent truncation.
+func (m *mockServer) appsResult(req *rpcRequest) json.RawMessage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var params []any
+	if err := json.Unmarshal(mustMarshal(req.Params), &params); err != nil || len(params) == 0 {
+		return json.RawMessage(`[]`)
+	}
+	rows := m.appRows
+	if filters, ok := params[0].([]any); ok {
+		for _, f := range filters {
+			clause, ok := f.([]any)
+			if !ok || len(clause) != 3 {
+				continue
+			}
+			field, _ := clause[0].(string)
+			op, _ := clause[1].(string)
+			if field == "name" && op == "=" {
+				var kept []map[string]any
+				for _, row := range rows {
+					if row["name"] == clause[2] {
+						kept = append(kept, row)
+					}
+				}
+				rows = kept
+			}
+		}
+	}
+	var limit, offset int
+	if len(params) > 1 {
+		if opts, ok := params[1].(map[string]any); ok {
+			if v, ok := opts["offset"].(float64); ok {
+				offset = int(v)
+			}
+			if v, ok := opts["limit"].(float64); ok {
+				limit = int(v)
+			}
+		}
+	}
+	if offset > len(rows) {
+		offset = len(rows)
+	}
+	rows = rows[offset:]
+	if limit > 0 && limit < len(rows) {
+		rows = rows[:limit]
+	}
+	m.appQueryOffsets = append(m.appQueryOffsets, offset)
+	data, _ := json.Marshal(rows)
+	return json.RawMessage(data)
+}
+
+// appQueryOffsetsSeen returns the offset option of each app.query call, in
+// order.
+func (m *mockServer) appQueryOffsetsSeen() []int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]int(nil), m.appQueryOffsets...)
+}
+
+// setApps installs count synthetic app entries named reconciler-app-N, for
+// pagination tests that need more than one page.
+func (m *mockServer) setApps(count int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.appRows = nil
+	for i := 0; i < count; i++ {
+		m.appRows = append(m.appRows, map[string]any{
+			"name":  fmt.Sprintf("reconciler-app-%03d", i),
+			"state": "RUNNING",
+			"active_workloads": map[string]any{
+				"containers":        1,
+				"container_details": []any{},
+			},
+		})
+	}
+}
+
 func fmtInt(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
@@ -322,11 +411,13 @@ func (m *mockServer) handleDownload(w http.ResponseWriter, r *http.Request) {
 // assertions.
 type spyServer struct {
 	*mockServer
-	mu         sync.Mutex
-	seenMethod string
-	seenParams string
-	create     map[string]any
-	update     map[string]any
+	mu              sync.Mutex
+	seenMethod      string
+	seenParams      string
+	create          map[string]any
+	update          map[string]any
+	appQueryFilters []any
+	appQueryOptions map[string]any
 }
 
 func newSpyServer(t *testing.T) *spyServer {
@@ -351,6 +442,21 @@ func (s *spyServer) dispatch(req *rpcRequest) (*rpcResponse, bool) {
 			if err := json.Unmarshal(data, &params); err == nil && len(params) > 0 {
 				if m, ok := params[0].(map[string]any); ok {
 					s.create = m
+				}
+			}
+		}
+	}
+	if req.Method == "app.query" && req.Params != nil {
+		var params []any
+		if err := json.Unmarshal(mustMarshal(req.Params), &params); err == nil {
+			if len(params) > 0 {
+				if f, ok := params[0].([]any); ok {
+					s.appQueryFilters = f
+				}
+			}
+			if len(params) > 1 {
+				if o, ok := params[1].(map[string]any); ok {
+					s.appQueryOptions = o
 				}
 			}
 		}
@@ -385,6 +491,18 @@ func (s *spyServer) lastCreate() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.create
+}
+
+func (s *spyServer) lastAppQueryFilters() []any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appQueryFilters
+}
+
+func (s *spyServer) lastAppQueryOptions() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.appQueryOptions
 }
 
 func (s *spyServer) lastUpdate() map[string]any {

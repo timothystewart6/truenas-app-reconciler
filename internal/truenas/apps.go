@@ -28,19 +28,33 @@ type ContainerInfo struct {
 	State       string `json:"state"` // crashed, created, exited, running, starting
 }
 
-// ActiveWorkload groups the containers of one app workload.
-type ActiveWorkload struct {
-	Containers []ContainerInfo `json:"container_details"`
+// AppWorkloads groups an app's running containers as reported by the
+// AppEntry active_workloads object. Only the container details the
+// reconciler consumes are modeled; the other native fields (used_ports,
+// volumes, images, networks) are ignored on decode.
+type AppWorkloads struct {
+	Containers       int             `json:"containers"`
+	ContainerDetails []ContainerInfo `json:"container_details"`
 }
 
 // App is an app entry from app.query. Name is the app_name identity used by
-// update, redeploy, start, and stop. The exact AppEntry field names are
-// source-informed and pending live verification; see docs/contract.md.
+// update, redeploy, start, and stop. The shape is modeled on the pinned
+// TS-25.10.10 AppEntry, whose active_workloads is an object carrying
+// container_details, not an array. See docs/contract.md.
 type App struct {
-	Name      string           `json:"name"`
-	State     AppEntryState    `json:"state"`
-	Workloads []ActiveWorkload `json:"active_workloads"`
+	Name      string        `json:"name"`
+	State     AppEntryState `json:"state"`
+	Workloads AppWorkloads  `json:"active_workloads"`
 }
+
+// appQuerySelect narrows app.query projections to the native fields the
+// client models, keeping responses far below the WebSocket message bound.
+var appQuerySelect = []string{"name", "state", "active_workloads"}
+
+// appPageSize bounds app.query pages so no single response approaches the
+// WebSocket message limit; Apps loops pages to return the full set without
+// silent truncation.
+const appPageSize = 20
 
 // Containers returns the per-container state of an app, including
 // non-running containers (crashed, created, exited, starting) by passing
@@ -57,26 +71,29 @@ func (c *Client) Containers(ctx context.Context, appName string) ([]ContainerInf
 	return out, nil
 }
 
-// FindAppByName returns the app entry with the given app_name. It returns
-// ErrNotFound when no app matches.
+// FindAppByName returns the app entry with the given app_name using a
+// server-side exact-name filter, so the lookup does not depend on the size
+// of the full app list. It returns ErrNotFound when no app matches.
 func (c *Client) FindAppByName(ctx context.Context, appName string) (*App, error) {
-	apps, err := c.Apps(ctx)
+	filters := []any{[]any{"name", "=", appName}}
+	apps, err := c.queryApps(ctx, filters, map[string]any{"select": appQuerySelect})
 	if err != nil {
 		return nil, err
 	}
-	for i := range apps {
-		if apps[i].Name == appName {
-			return &apps[i], nil
-		}
+	if len(apps) == 1 {
+		return &apps[0], nil
 	}
-	return nil, fmt.Errorf("%w: app %q", ErrNotFound, appName)
+	if len(apps) == 0 {
+		return nil, fmt.Errorf("%w: app %q", ErrNotFound, appName)
+	}
+	return nil, fmt.Errorf("truenas: app.query for %q returned %d entries, want at most 1", appName, len(apps))
 }
 
-// Apps returns all app entries. The middleware supports filtered queries,
-// but the filter syntax is not yet verified, so matching is done
-// client-side.
-func (c *Client) Apps(ctx context.Context) ([]App, error) {
-	raw, err := c.app.call(ctx, "app.query", []any{})
+// queryApps runs app.query with the given filters and options. Both
+// positional arguments are always sent (QueryArgs: filters, options) so an
+// empty filter list is explicit rather than relying on positional defaults.
+func (c *Client) queryApps(ctx context.Context, filters []any, options map[string]any) ([]App, error) {
+	raw, err := c.app.call(ctx, "app.query", []any{filters, options})
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +102,29 @@ func (c *Client) Apps(ctx context.Context) ([]App, error) {
 		return nil, fmt.Errorf("truenas: app.query: unexpected result shape: %w", err)
 	}
 	return apps, nil
+}
+
+// Apps returns all app entries, fetched in bounded pages via the supported
+// offset/limit query options and assembled until exhausted, so no single
+// response approaches the WebSocket message bound and nothing is silently
+// truncated.
+func (c *Client) Apps(ctx context.Context) ([]App, error) {
+	var out []App
+	for offset := 0; ; offset += appPageSize {
+		options := map[string]any{
+			"limit":  appPageSize,
+			"offset": offset,
+			"select": appQuerySelect,
+		}
+		page, err := c.queryApps(ctx, []any{}, options)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page...)
+		if len(page) < appPageSize {
+			return out, nil
+		}
+	}
 }
 
 // AppConfig returns the full stored config dict for an app via app.config.
