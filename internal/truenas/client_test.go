@@ -192,7 +192,8 @@ func TestUpdateRedeployUseStringName(t *testing.T) {
 	c, _ := New(testConfig(t, srv.mockServer))
 	defer c.Close()
 
-	if _, err := c.UpdateApp(context.Background(), "reconciler-test", "services: {}\n"); err != nil {
+	const compose = "services: {}\n"
+	if _, err := c.UpdateApp(context.Background(), "reconciler-test", compose); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.RedeployApp(context.Background(), "reconciler-test"); err != nil {
@@ -203,6 +204,17 @@ func TestUpdateRedeployUseStringName(t *testing.T) {
 	}
 	if got := srv.lastParamsString(); !strings.Contains(got, "reconciler-test") {
 		t.Fatalf("params missing app name: %s", got)
+	}
+
+	// Live SCALE 25.10.5 and the official schema put the config key directly
+	// on positional argument 2 of app.update; the earlier {update:{...}}
+	// nesting was rejected.
+	upd := srv.lastUpdate()
+	if got := upd["custom_compose_config_string"]; got != compose {
+		t.Fatalf("positional arg 2 = %v, want direct custom_compose_config_string", got)
+	}
+	if _, ok := upd["update"]; ok {
+		t.Fatal("app.update payload must not nest config under an 'update' key")
 	}
 }
 

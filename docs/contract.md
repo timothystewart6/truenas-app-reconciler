@@ -96,9 +96,12 @@ listing needs CATALOG_READ.
   `custom_compose_config_string` (YAML string) are mutually exclusive.
   `app_name` must match `^[a-z]([-a-z0-9]*[a-z0-9])?$`, max 40 chars. `train`
   defaults to `stable`, `version` defaults to `latest`.
-- `app.update` takes `[app_name, {update:{custom_compose_config_string:"..."}}]`.
-  Source-verified in `plugins/apps/crud.py` `do_update`: the payload is
-  validated, the config rewritten, `app.query` CHANGED emitted, then
+- `app.update` takes `[app_name, {custom_compose_config_string:"..."}]`; the
+  config key sits directly on positional argument 2. An earlier
+  `{update:{custom_compose_config_string:"..."}}` nesting was inferred from
+  `plugins/apps/crud.py` `do_update` but rejected by the live SCALE 25.10.5
+  service, whose official schema puts it directly. The payload is validated,
+  the config rewritten, `app.query` CHANGED emitted, then
   `docker compose up --force-recreate --remove-orphans` runs unless the app
   is STOPPED. Update on a running app is effectively a redeploy.
 - `app.redeploy [app_name]` re-renders the stored config and runs the same

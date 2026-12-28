@@ -326,12 +326,13 @@ type spyServer struct {
 	seenMethod string
 	seenParams string
 	create     map[string]any
+	update     map[string]any
 }
 
 func newSpyServer(t *testing.T) *spyServer {
 	t.Helper()
 	m := newMockServer(t)
-	s := &spyServer{mockServer: m, create: map[string]any{}}
+	s := &spyServer{mockServer: m, create: map[string]any{}, update: map[string]any{}}
 	m.dispatchFn = s.dispatch
 	return s
 }
@@ -350,6 +351,16 @@ func (s *spyServer) dispatch(req *rpcRequest) (*rpcResponse, bool) {
 			if err := json.Unmarshal(data, &params); err == nil && len(params) > 0 {
 				if m, ok := params[0].(map[string]any); ok {
 					s.create = m
+				}
+			}
+		}
+	}
+	if req.Method == "app.update" && req.Params != nil {
+		if data, err := json.Marshal(req.Params); err == nil {
+			var params []any
+			if err := json.Unmarshal(data, &params); err == nil && len(params) > 1 {
+				if m, ok := params[1].(map[string]any); ok {
+					s.update = m
 				}
 			}
 		}
@@ -374,6 +385,12 @@ func (s *spyServer) lastCreate() map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.create
+}
+
+func (s *spyServer) lastUpdate() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.update
 }
 
 // rejectingServer answers auth.login_ex with AUTH_ERR.

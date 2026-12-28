@@ -185,9 +185,7 @@ func (c *Client) CreateApp(ctx context.Context, req CreateAppRequest) (JobHandle
 // without redeploying.
 func (c *Client) UpdateApp(ctx context.Context, appName string, composeConfigString string) (JobHandle, error) {
 	payload := map[string]any{
-		"update": map[string]any{
-			"custom_compose_config_string": composeConfigString,
-		},
+		"custom_compose_config_string": composeConfigString,
 	}
 	raw, err := c.app.call(ctx, "app.update", []any{appName, payload})
 	if err != nil {
