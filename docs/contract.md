@@ -173,8 +173,9 @@ listing needs CATALOG_READ.
   (`crud.py` `get_current_app_config`; the result is a plain dict). The webui
   corroborates: the custom-app form renders `app.config` directly as the
   compose document. The wrapped `custom_compose_config` form is the create
-  REQUEST envelope only. A live capture of the reply for an include-based
-  custom app is still pending qualification; the reconciler fails safe
+  REQUEST envelope only. Live-verified on SCALE 25.10.10: an include-based
+  custom app created through that request envelope returns this top-level
+  `include` shape on `app.config` readback. The reconciler still fails safe
   (refuses as ambiguous) on any shape mismatch.
 
 ## Jobs
