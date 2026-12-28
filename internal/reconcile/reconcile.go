@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"sort"
 	"sync"
 	"time"
 
@@ -86,6 +87,11 @@ type applyState struct {
 	// Revision is the hex sha256 digest of the desired Compose bytes whose
 	// apply was recorded.
 	Revision string `json:"revision"`
+	// External is the opaque non-secret external revision the acknowledged
+	// apply recorded. It is empty when no external revision has been applied,
+	// and it is recorded as supplied by the delivery mechanism; the reconciler
+	// cannot verify that it is non-secret.
+	External string `json:"external,omitempty"`
 	// Pending is true from before the first mutation of an apply pass until
 	// the pass has verified convergence. A pending record means the apply was
 	// interrupted or unverified and must be redone.
@@ -141,18 +147,31 @@ func New(client AppClient, opts Options) *Reconciler {
 
 // lockExclusive acquires the exclusion locks for a target and returns their
 // release function. Two targets conflict when they share an app name (their
-// create, redeploy, and settle all act on one app) or a destination path (their
-// file and state writes and the state they read all act on one file and its
-// sidecar). It acquires the app lock before the destination lock in a fixed
-// order, so conflicting targets serialize, targets that share neither run in
-// parallel, and no lock cycle can form. The locks bound in-process concurrency
-// only; cross-process exclusion is the caller's scheduling guarantee, because
-// the middleware exposes no exclusive-create or compare-and-swap primitive.
+// create, redeploy, and settle all act on one app) or any managed destination
+// path (their file and state writes and the state they read all act on those
+// paths). It acquires the app lock first, then the managed destination paths in
+// sorted order, so conflicting targets serialize, targets that share neither
+// run in parallel, and no lock cycle can form even when two targets manage the
+// same set of paths in different declaration orders. The locks bound in-process
+// concurrency only; cross-process exclusion is the caller's scheduling
+// guarantee, because the middleware exposes no exclusive-create or
+// compare-and-swap primitive.
 func (r *Reconciler) lockExclusive(t Target) func() {
 	releaseApp := r.acquireKey(r.appLocks, t.AppName)
-	releasePath := r.acquireKey(r.pathLocks, t.Path)
+	paths := make([]string, 0, len(t.Files)+1)
+	paths = append(paths, t.Path)
+	for _, mf := range t.Files {
+		paths = append(paths, mf.Path)
+	}
+	sort.Strings(paths)
+	releases := make([]func(), 0, len(paths))
+	for _, p := range paths {
+		releases = append(releases, r.acquireKey(r.pathLocks, p))
+	}
 	return func() {
-		releasePath()
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
 		releaseApp()
 	}
 }
@@ -170,11 +189,12 @@ func (r *Reconciler) acquireKey(locks map[string]*sync.Mutex, key string) func()
 	return mu.Unlock
 }
 
-// Reconcile drives one app target toward the desired Compose file. It validates
-// the target, reads the actual file, apply state, and app state, performs only
-// the mutations needed to converge, waits for each native job, and verifies the
-// applied result before recording it. The desired bytes are treated as strictly
-// read-only.
+// Reconcile drives one app target toward its desired state: the Compose file,
+// every additional managed file, and the acknowledged external revision. It
+// validates the target, reads the actual files, apply state, and app state,
+// performs only the mutations needed to converge, waits for each native job,
+// and verifies the applied result before recording it. The desired bytes are
+// treated as strictly read-only.
 func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byte) (Result, error) {
 	if err := target.validate(r.opts); err != nil {
 		return Result{}, err
@@ -184,14 +204,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 
 	res := Result{}
 
-	// 1. Determine the file state before touching anything. A read that fails
-	// for any reason other than "not found" is treated as unknown and aborts:
-	// a failed read never proves a path is absent or safe to overwrite.
-	fileMissing, fileDrift, err := r.fileState(ctx, target.Path, desired)
+	// 1. Determine the file state for the Compose file and every additional
+	// managed file before touching anything. A read that fails for any reason
+	// other than "not found" is treated as unknown and aborts: a failed read
+	// never proves a path is absent or safe to overwrite.
+	drifted, err := r.driftedFiles(ctx, target, desired)
 	if err != nil {
 		return Result{}, err
 	}
-	needWrite := fileMissing || fileDrift
+	needWrite := len(drifted) > 0
 
 	// 2. Read the durable apply state. A missing record means this target has
 	// never been applied by the reconciler. An unparseable record cannot prove
@@ -203,13 +224,24 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	if err != nil {
 		return Result{}, err
 	}
-	// applied: a verified pass already recorded this exact revision. uncertain:
-	// a pending or corrupt record cannot prove convergence, so the apply must be
-	// redone. stale: a verified pass recorded a different revision, so the
-	// current bytes are not known to be applied.
-	applied := stateExists && !st.Pending && st.Revision == rev
+	// The desired external revision is only meaningful once delivery is
+	// acknowledged. Until then the reconciler treats the external revision as
+	// unchanged, so a periodic run carrying an unacknowledged revision stays a
+	// no-op while converged instead of redeploying for a change it cannot yet
+	// confirm.
+	desiredExternal := st.External
+	if target.External.Delivered {
+		desiredExternal = target.External.Revision
+	}
+	externalChanged := desiredExternal != st.External
+
+	// applied: a verified pass already recorded this exact revision and external
+	// revision. uncertain: a pending or corrupt record cannot prove convergence,
+	// so the apply must be redone. stale: a verified pass recorded different
+	// desired state, so the current state is not known to be applied.
+	applied := stateExists && !st.Pending && st.Revision == rev && st.External == desiredExternal
 	uncertain := st.Pending
-	stale := stateExists && !st.Pending && st.Revision != rev
+	stale := stateExists && !st.Pending && !applied
 
 	// 3. Determine the app registration.
 	app, err := r.client.FindAppByName(ctx, target.AppName)
@@ -218,25 +250,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	}
 
 	if app == nil {
-		// Missing registration: claim the apply, restore the file first so the
+		// Missing registration: claim the apply, restore the files first so the
 		// include resolves at deploy time, then create the app with the external
 		// include. The create deploy applies the current bytes, so the applied
 		// record is written only after the create verifies and settles.
-		if err := r.writeApplyState(ctx, target, applyState{Revision: rev, Pending: true}); err != nil {
+		if err := r.writeApplyState(ctx, target, applyState{Revision: rev, External: desiredExternal, Pending: true}); err != nil {
 			return Result{}, err
 		}
 		if needWrite {
-			if err := r.writeAndVerify(ctx, target, desired); err != nil {
+			actions, err := r.writeDrifted(ctx, target, drifted)
+			if err != nil {
 				return Result{}, err
 			}
-			res.Actions = append(res.Actions, Action{Kind: WriteFileAction, App: target.AppName, Path: target.Path})
+			res.Actions = append(res.Actions, actions...)
 		}
 		createdState, err := r.createAndVerify(ctx, target)
 		if err != nil {
 			return Result{}, err
 		}
 		res.Actions = append(res.Actions, Action{Kind: CreateAppAction, App: target.AppName, Path: target.Path})
-		if err := r.recordApplied(ctx, target, rev); err != nil {
+		if err := r.recordApplied(ctx, target, rev, desiredExternal); err != nil {
 			return Result{}, err
 		}
 		res.Converged = true
@@ -263,8 +296,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 		return Result{}, fmt.Errorf("reconcile: app %q exists but does not reference destination %q; refusing to take over an ambiguous app", target.AppName, target.Path)
 	}
 
-	// 6. A verified-applied revision with a converged file is a true no-op: no
-	// mutation and no state write.
+	// 6. A verified-applied revision and external revision with converged files
+	// is a true no-op: no mutation and no state write.
 	if applied && !needWrite {
 		res.Converged = true
 		return res, nil
@@ -273,28 +306,31 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	// 7. Apply pass. Claim the apply before the first mutation so an
 	// interruption after any mutation leaves a durable pending record that a
 	// later pass recovers from.
-	if err := r.writeApplyState(ctx, target, applyState{Revision: rev, Pending: true}); err != nil {
+	if err := r.writeApplyState(ctx, target, applyState{Revision: rev, External: desiredExternal, Pending: true}); err != nil {
 		return Result{}, err
 	}
 
-	// 8. Repair file drift. A stopped app is left stopped: the restored file
-	// takes effect on its next start, and the reconciler never starts an app
+	// 8. Repair file drift. A stopped app is left stopped: the restored files
+	// take effect on their next start, and the reconciler never starts an app
 	// the operator intentionally stopped.
 	if needWrite {
-		if err := r.writeAndVerify(ctx, target, desired); err != nil {
+		actions, err := r.writeDrifted(ctx, target, drifted)
+		if err != nil {
 			return Result{}, err
 		}
-		res.Actions = append(res.Actions, Action{Kind: WriteFileAction, App: target.AppName, Path: target.Path})
+		res.Actions = append(res.Actions, actions...)
 	}
 
-	// 9. Redeploy so the app re-reads the include. It is required when the file
-	// changed in this pass or when the durable record shows the apply was not
-	// verified: a pending or stale record means a failed or interrupted redeploy
-	// must be retried even when the file bytes already converged. A converged
-	// target with no apply record is adopted by recording the revision without a
-	// redundant redeploy, because no mutation was ever claimed for it. A stopped
-	// app is never redeployed.
-	needRedeploy := needWrite || uncertain || stale
+	// 9. Redeploy so the app re-reads the include and picks up any acknowledged
+	// external revision. It is required when a managed file changed in this
+	// pass, when an acknowledged external revision differs from the recorded
+	// one, or when the durable record shows the apply was not verified: a
+	// pending or stale record means a failed or interrupted redeploy must be
+	// retried even when the file bytes already converged. A converged target
+	// with no apply record and no external change is adopted by recording the
+	// revision without a redundant redeploy, because no mutation was ever
+	// claimed for it. A stopped app is never redeployed.
+	needRedeploy := needWrite || externalChanged || uncertain || stale
 	if needRedeploy && settled != truenas.AppStateStopped {
 		if err := r.redeployAndVerify(ctx, target); err != nil {
 			return Result{}, err
@@ -305,10 +341,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 		}
 	}
 
-	// 10. Record the revision as applied only after every mutation and job has
-	// completed and verified. A failure to record leaves the pending claim in
-	// place so the next pass retries instead of reporting a false no-op.
-	if err := r.recordApplied(ctx, target, rev); err != nil {
+	// 10. Record the revision and external revision as applied only after every
+	// mutation and job has completed and verified. A failure to record leaves
+	// the pending claim in place so the next pass retries instead of reporting a
+	// false no-op.
+	if err := r.recordApplied(ctx, target, rev, desiredExternal); err != nil {
 		return Result{}, err
 	}
 
@@ -352,9 +389,10 @@ func (r *Reconciler) writeApplyState(ctx context.Context, target Target, st appl
 	return r.writeVerified(ctx, statePathOf(target), data)
 }
 
-// recordApplied writes the final applied record for a verified revision.
-func (r *Reconciler) recordApplied(ctx context.Context, target Target, rev string) error {
-	return r.writeApplyState(ctx, target, applyState{Revision: rev})
+// recordApplied writes the final applied record for a verified revision and
+// the acknowledged external revision it was applied against.
+func (r *Reconciler) recordApplied(ctx context.Context, target Target, rev string, external string) error {
+	return r.writeApplyState(ctx, target, applyState{Revision: rev, External: external})
 }
 
 // fileState reports whether the destination file is missing or differs from
@@ -376,10 +414,48 @@ func (r *Reconciler) fileState(ctx context.Context, path string, desired []byte)
 	return false, !bytes.Equal(actual, desired), nil
 }
 
-// writeAndVerify writes the desired file and confirms the write landed by
-// reading it back.
-func (r *Reconciler) writeAndVerify(ctx context.Context, target Target, desired []byte) error {
-	return r.writeVerified(ctx, target.Path, desired)
+// managedFiles returns the full set of files the reconciler owns for a target:
+// the desired Compose file at Path, followed by every additional managed file.
+// The Compose file is always present and reconciled; a target with no extra
+// managed files yields the single-Compose-file set, preserving prior behavior.
+func (t Target) managedFiles(desired []byte) []ManagedFile {
+	files := make([]ManagedFile, 0, len(t.Files)+1)
+	files = append(files, ManagedFile{Path: t.Path, Content: desired})
+	files = append(files, t.Files...)
+	return files
+}
+
+// driftedFiles reports which of the target's managed files are missing or
+// differ from their desired content, in declaration order. A read that fails
+// for any reason other than not-found is returned as an error so the caller
+// aborts; a failed read never proves a file is absent or safe to overwrite.
+func (r *Reconciler) driftedFiles(ctx context.Context, target Target, desired []byte) ([]ManagedFile, error) {
+	var drifted []ManagedFile
+	for _, mf := range target.managedFiles(desired) {
+		missing, drift, err := r.fileState(ctx, mf.Path, mf.Content)
+		if err != nil {
+			return nil, err
+		}
+		if missing || drift {
+			drifted = append(drifted, mf)
+		}
+	}
+	return drifted, nil
+}
+
+// writeDrifted restores each drifted managed file, verifying every write by
+// read-back, and returns one action per file for the result record. It writes
+// only files declared as managed; externally managed files, including secret
+// files, are never touched here.
+func (r *Reconciler) writeDrifted(ctx context.Context, target Target, drifted []ManagedFile) ([]Action, error) {
+	var actions []Action
+	for _, mf := range drifted {
+		if err := r.writeVerified(ctx, mf.Path, mf.Content); err != nil {
+			return nil, err
+		}
+		actions = append(actions, Action{Kind: WriteFileAction, App: target.AppName, Path: mf.Path})
+	}
+	return actions, nil
 }
 
 // writeVerified writes content to path, waits for the native job, and confirms
