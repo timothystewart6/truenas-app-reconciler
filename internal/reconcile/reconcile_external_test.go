@@ -333,6 +333,95 @@ func TestReconcileExternalRedeployFailureLeavesRetryableClaim(t *testing.T) {
 	}
 }
 
+func TestReconcileStoppedAppExternalRevisionDeferred(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.setFile(testEnvPath, []byte(testEnvContent))
+	setStateRecord(t, f, testTarget(), applyState{
+		Revision: revisionOf(testCompose),
+		External: "rotation-1",
+	})
+	f.mu.Lock()
+	f.apps[testApp].state = truenas.AppStateStopped
+	f.mu.Unlock()
+	target := externalTarget(ExternalSignal{Revision: "rotation-2", Delivered: true})
+
+	// An acknowledged external revision that needs recreation while the app
+	// is operator-stopped is deferred, not applied: the stopped app is never
+	// redeployed and the revision is never recorded as applied, because that
+	// would claim running containers carry a state they never received.
+	first, err := rec.Reconcile(context.Background(), target, testCompose)
+	if err == nil {
+		t.Fatal("expected a deferral error for an operator-stopped app")
+	}
+	if !strings.Contains(err.Error(), "operator-stopped") {
+		t.Errorf("error = %v, want operator-stopped deferral", err)
+	}
+	if first.Converged {
+		t.Error("Converged = true for a deferred stopped apply")
+	}
+	if f.hasCall("RedeployApp:") {
+		t.Error("stopped app was redeployed")
+	}
+	st, ok := readStateRecord(t, f, target)
+	if !ok || !st.Pending || st.External != "rotation-2" {
+		t.Errorf("state = %+v (exists=%v), want a staged pending claim carrying the new external revision", st, ok)
+	}
+
+	// The operator starts the app. The next pass completes the deferred apply
+	// with a single redeploy and records it as applied.
+	f.mu.Lock()
+	f.apps[testApp].state = truenas.AppStateRunning
+	f.mu.Unlock()
+	second, err := rec.Reconcile(context.Background(), target, testCompose)
+	if err != nil {
+		t.Fatalf("Reconcile after start: %v", err)
+	}
+	if !second.Converged {
+		t.Error("Converged = false after the app was started")
+	}
+	want := []Action{{Kind: RedeployAction, App: testApp, Path: testPath}}
+	if !equalActions(second.Actions, want) {
+		t.Errorf("Actions = %v, want redeploy only after start", second.Actions)
+	}
+	st, ok = readStateRecord(t, f, target)
+	if !ok || st.Pending || st.External != "rotation-2" {
+		t.Errorf("state = %+v (exists=%v), want applied record for the external revision", st, ok)
+	}
+}
+
+func TestReconcileIncompleteExternalSignalIsNoOp(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.setFile(testEnvPath, []byte(testEnvContent))
+	setStateRecord(t, f, testTarget(), applyState{
+		Revision: revisionOf(testCompose),
+		External: "rotation-1",
+	})
+	// An acknowledgment without a revision is an incomplete signal: the
+	// reconciler cannot act on a delivery it cannot identify, so the run stays
+	// a converged no-op instead of applying an unnamed revision.
+	target := externalTarget(ExternalSignal{Revision: "", Delivered: true})
+
+	res, err := rec.Reconcile(context.Background(), target, testCompose)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.Converged {
+		t.Error("Converged = false, want true")
+	}
+	if len(res.Actions) != 0 {
+		t.Errorf("Actions = %v, want no-op for an incomplete signal", res.Actions)
+	}
+	for _, c := range f.callList() {
+		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+			t.Errorf("unexpected mutation call %q for an incomplete signal", c)
+		}
+	}
+	st, ok := readStateRecord(t, f, target)
+	if !ok || st.External != "rotation-1" {
+		t.Errorf("state = %+v (exists=%v), want the recorded external revision unchanged", st, ok)
+	}
+}
+
 func TestReconcileNeverTouchesUndeclaredFiles(t *testing.T) {
 	f, rec := ownedFixture(t)
 	// An externally managed secret file exists next to the managed files. The

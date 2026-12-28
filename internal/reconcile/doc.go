@@ -15,6 +15,15 @@
 // an acknowledged external revision change. It never deletes apps or data,
 // never starts an intentionally stopped app, and never takes over an app whose
 // Compose include does not already reference the declared destination path.
+// When a pass determines that a redeploy is required but the app is
+// intentionally stopped, the apply is deferred: any managed files are still
+// restored because they take effect at the next start, but the revision is not
+// recorded as applied, the pending claim stays staged, and the pass reports
+// the deferral instead of convergence, so a later pass completes the redeploy
+// once the app is running. A redeploy that settles CRASHED is a failed apply
+// reported as an actionable error and retried by a later pass, not a
+// convergence. Both cover only this reconciler's own triggered redeploy, not
+// periodic runtime health repair.
 // Every file not declared as managed, including externally managed secret
 // files, is left untouched. Ownership is a bounded check of the top-level
 // include of the stored Compose document that app.config returns verbatim, so
@@ -30,10 +39,11 @@
 // delivery mechanism that owns the values and their security. The target
 // carries only the delivery's non-secret signal: an opaque revision identifier
 // and a delivery acknowledgment. The reconciler treats the revision as a
-// desired change only once delivery is acknowledged, so an unacknowledged
-// revision never triggers a redeploy, and it redeploys an owned app when an
-// acknowledged revision differs from the one recorded. The reconciler never
-// ingests secret values or hashes of secret contents.
+// desired change only once delivery is acknowledged and the revision is
+// non-empty, so an unacknowledged or incomplete signal never triggers a
+// redeploy, and it redeploys an owned app when an acknowledged revision differs
+// from the one recorded. The reconciler never ingests secret values or hashes
+// of secret contents.
 //
 // Across invocations the reconciler keeps a small durable apply-state record in
 // a sidecar file next to the destination. Each apply pass claims the revision

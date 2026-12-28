@@ -79,8 +79,9 @@ type ExternalSignal struct {
 	// Delivered is the delivery acknowledgment. The delivery mechanism sets it
 	// true only after it has confirmed the revision's values reached TrueNAS.
 	// The reconciler treats an external revision as a desired change only when
-	// delivery is acknowledged, so an unacknowledged revision does not trigger
-	// a redeploy and periodic runs stay no-ops while converged.
+	// delivery is acknowledged and the revision is non-empty, so an
+	// unacknowledged or incomplete signal does not trigger a redeploy and
+	// periodic runs stay no-ops while converged.
 	Delivered bool
 }
 

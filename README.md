@@ -23,7 +23,7 @@ Git owns desired configuration, Doco CD owns scheduling and deployment of the he
 - Reconcile non-secret configuration and respond to externally managed secret changes without handling secret delivery.
 - Never automatically delete apps or data, or modify unmanaged resources.
 
-The TrueNAS API client is implemented, but the reconciler and container aren't available yet. See the [API contract](docs/contract.md) for verified behavior and limitations, and the [architecture](docs/architecture.md) for the planned reconciliation behavior.
+The TrueNAS API client and the one-shot reconciliation library are implemented and tested against the versioned API contract. The packaged container and the Doco CD wiring that invokes it on Git changes and on a schedule are still future work. See the [API contract](docs/contract.md) for verified behavior and limitations, and the [architecture](docs/architecture.md) for the reconciliation behavior and the delivery protocol for externally managed revisions.
 
 ## Contributing
 

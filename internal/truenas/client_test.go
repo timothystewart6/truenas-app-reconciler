@@ -553,6 +553,26 @@ func TestReadFileMissingFileMapsToNotFound(t *testing.T) {
 	}
 }
 
+func TestReadFileNonMissingEfaultDoesNotMapToNotFound(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	// CallError defaults its errno to EFAULT, so an unrelated EFAULT-bearing
+	// failure (not the "is not a file" reason) must not be mapped to
+	// ErrNotFound. The reconciler reads ErrNotFound as "absent, safe to
+	// overwrite", so over-mapping would authorize clobbering a file that
+	// exists. See docs/contract.md.
+	srv.setJob(104, "FAILED", "read /mnt/tank/apps/locked/.env: EFAULT (input/output error)")
+	_, err := c.ReadFile(context.Background(), "/mnt/tank/apps/locked/.env")
+	if err == nil {
+		t.Fatal("expected an error for a failed filesystem.get job")
+	}
+	if errors.Is(err, ErrNotFound) {
+		t.Fatalf("EFAULT job error without the missing-file reason must not map to ErrNotFound, got %v", err)
+	}
+}
+
 func TestWriteFileJobOwnedByTransferIdentity(t *testing.T) {
 	srv := newMockServer(t)
 	c, _ := New(testConfig(t, srv))

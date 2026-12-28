@@ -225,12 +225,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 		return Result{}, err
 	}
 	// The desired external revision is only meaningful once delivery is
-	// acknowledged. Until then the reconciler treats the external revision as
-	// unchanged, so a periodic run carrying an unacknowledged revision stays a
-	// no-op while converged instead of redeploying for a change it cannot yet
-	// confirm.
+	// acknowledged, and an acknowledgment without a revision is an incomplete
+	// signal. Until both are present the reconciler treats the external revision
+	// as unchanged, so a periodic run carrying an unacknowledged or incomplete
+	// revision stays a no-op while converged instead of redeploying for a change
+	// it cannot yet confirm. A revision that matches the recorded one is also
+	// unchanged, so an already-applied revision is never re-applied. Together
+	// these keep absent, stale, and mismatched signals from triggering an apply.
 	desiredExternal := st.External
-	if target.External.Delivered {
+	if target.External.Delivered && target.External.Revision != "" {
 		desiredExternal = target.External.Revision
 	}
 	externalChanged := desiredExternal != st.External
@@ -329,9 +332,21 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	// retried even when the file bytes already converged. A converged target
 	// with no apply record and no external change is adopted by recording the
 	// revision without a redundant redeploy, because no mutation was ever
-	// claimed for it. A stopped app is never redeployed.
+	// claimed for it.
+	//
+	// An operator-stopped app is never started, stopped, or redeployed. When a
+	// redeploy is required but the app is stopped, the apply is deferred: the
+	// managed files (if any) were already restored above and take effect at the
+	// next start, but the revision is deliberately not recorded as applied,
+	// because that would claim running containers carry a state they never
+	// received. The pending claim from step 7 stays staged, so a later pass
+	// completes the redeploy and records the apply once the app is running.
+	// Steady-state converged targets remain no-ops.
 	needRedeploy := needWrite || externalChanged || uncertain || stale
-	if needRedeploy && settled != truenas.AppStateStopped {
+	if needRedeploy && settled == truenas.AppStateStopped {
+		return res, fmt.Errorf("reconcile: app %q is operator-stopped; the pending apply is deferred until the app is started and a later pass redeploys it", target.AppName)
+	}
+	if needRedeploy {
 		if err := r.redeployAndVerify(ctx, target); err != nil {
 			return Result{}, err
 		}
@@ -517,7 +532,11 @@ func (r *Reconciler) createAndVerify(ctx context.Context, target Target) (truena
 }
 
 // redeployAndVerify redeploys the app so it re-reads the restored include, and
-// confirms the app settled afterward.
+// confirms the app settled afterward. A redeploy that settles CRASHED is a
+// failed apply: it returns an actionable error so the caller does not record
+// the revision as applied and a later pass retries it. This validates the
+// change-triggered redeploy only; it is not periodic runtime health repair,
+// and an untouched app that happens to be CRASHED is left alone.
 func (r *Reconciler) redeployAndVerify(ctx context.Context, target Target) error {
 	job, err := r.client.RedeployApp(ctx, target.AppName)
 	if err != nil {
@@ -526,8 +545,12 @@ func (r *Reconciler) redeployAndVerify(ctx context.Context, target Target) error
 	if err := r.client.WaitJob(ctx, job); err != nil {
 		return fmt.Errorf("reconcile: redeploy app %q: %w", target.AppName, err)
 	}
-	if _, err := r.settle(ctx, target.AppName); err != nil {
+	state, err := r.settle(ctx, target.AppName)
+	if err != nil {
 		return fmt.Errorf("reconcile: app %q did not settle after redeploy: %w", target.AppName, err)
+	}
+	if state == truenas.AppStateCrashed {
+		return fmt.Errorf("reconcile: app %q settled CRASHED after redeploy; the apply was not recorded and a later pass retries it", target.AppName)
 	}
 	return nil
 }
