@@ -17,8 +17,12 @@ var appNamePattern = regexp.MustCompile(`^[a-z]([-a-z0-9]*[a-z0-9])?$`)
 // maxAppNameLength is the middleware's app_name length cap.
 const maxAppNameLength = 40
 
-// Target identifies one app registration and the single managed Compose file
-// it includes. Both fields are required and are validated before any mutation.
+// Target identifies one app registration, the managed destination files it
+// owns, and the desired external revision signal. AppName and Path are
+// required and are validated before any mutation. Files lists additional
+// explicitly managed non-secret files the reconciler owns and restores
+// alongside the Compose file, and External carries the operator's non-secret
+// signal for externally managed configuration or secret revisions.
 type Target struct {
 	// AppName is the TrueNAS app_name identity used by query, create, and
 	// redeploy. It must satisfy the middleware naming rules.
@@ -27,6 +31,58 @@ type Target struct {
 	// Path is the absolute dataset path of the desired Compose file. The
 	// reconciler owns this path and restores it when missing or changed.
 	Path string
+
+	// Files lists additional explicitly managed non-secret files the
+	// reconciler owns and restores alongside the Compose file, such as
+	// environment files referenced by the Compose document. Each path is
+	// validated with the same rules as Path and must not duplicate it or
+	// another managed file. A nil or empty slice keeps the single-Compose-file
+	// behavior. Only files declared here and the Compose file are ever
+	// reconciled; every other file on the target, including externally managed
+	// secret files, is left untouched.
+	Files []ManagedFile
+
+	// External is the operator's non-secret signal for externally managed
+	// configuration or secret revisions. The zero value means no external
+	// signal, preserving the single-Compose-file behavior.
+	External ExternalSignal
+}
+
+// ManagedFile is one explicitly managed non-secret file the reconciler owns.
+// The reconciler restores it when missing or changed and verifies the write by
+// read-back. It never treats the content as a secret, and it never overwrites a
+// file that is not declared here; externally managed secret files stay under
+// the delivery mechanism's control. Path is the absolute dataset destination
+// and must satisfy the same rules as Target.Path. Content is the desired bytes.
+type ManagedFile struct {
+	// Path is the absolute dataset path of the managed file.
+	Path string
+
+	// Content is the desired file content.
+	Content []byte
+}
+
+// ExternalSignal is the operator's non-secret signal for externally managed
+// configuration or secret revisions. The operator's delivery mechanism owns
+// delivering the actual values to TrueNAS and securing them; the reconciler
+// consumes only a non-secret revision identifier and the delivery
+// acknowledgment. It never ingests secret values or hashes of secret contents.
+type ExternalSignal struct {
+	// Revision is an opaque, non-secret identifier of the desired external
+	// revision. The delivery mechanism changes it when it publishes a new
+	// desired revision, even when the Compose file and Git revision are
+	// unchanged. It must never carry a secret value or a hash of secret
+	// contents; the reconciler records it as supplied and cannot verify that
+	// claim, so the delivery mechanism owns keeping it non-secret.
+	Revision string
+
+	// Delivered is the delivery acknowledgment. The delivery mechanism sets it
+	// true only after it has confirmed the revision's values reached TrueNAS.
+	// The reconciler treats an external revision as a desired change only when
+	// delivery is acknowledged and the revision is non-empty, so an
+	// unacknowledged or incomplete signal does not trigger a redeploy and
+	// periodic runs stay no-ops while converged.
+	Delivered bool
 }
 
 // Options configures a Reconciler.
@@ -54,7 +110,10 @@ const DefaultPollInterval = 250 * time.Millisecond
 
 // validate checks the target against the middleware rules and the configured
 // path policy. It runs before any network call so an invalid target never
-// reaches the TrueNAS API.
+// reaches the TrueNAS API. Every managed file path is validated with the same
+// rules as the Compose destination, and a managed file may not duplicate the
+// Compose destination or another managed file, because two declarations of one
+// path would make the desired content ambiguous.
 func (t Target) validate(opts Options) error {
 	if t.AppName == "" {
 		return errors.New("reconcile: app name is required")
@@ -65,7 +124,20 @@ func (t Target) validate(opts Options) error {
 	if !appNamePattern.MatchString(t.AppName) {
 		return fmt.Errorf("reconcile: app name %q is not a valid TrueNAS app name", t.AppName)
 	}
-	return validatePath(t.Path, opts.AllowedRoot)
+	if err := validatePath(t.Path, opts.AllowedRoot); err != nil {
+		return err
+	}
+	seen := map[string]bool{t.Path: true}
+	for i, mf := range t.Files {
+		if err := validatePath(mf.Path, opts.AllowedRoot); err != nil {
+			return fmt.Errorf("reconcile: managed file %d: %w", i, err)
+		}
+		if seen[mf.Path] {
+			return fmt.Errorf("reconcile: managed file %d duplicates destination %q", i, mf.Path)
+		}
+		seen[mf.Path] = true
+	}
+	return nil
 }
 
 // validatePath enforces the safe-path rules for the destination file before

@@ -13,10 +13,15 @@ import (
 )
 
 // isFileMissing reports whether a filesystem.get job error describes a
-// missing file. filesystem.get raises CallError("{path} is not a file")
-// with the default EFAULT errno.
+// missing file. filesystem.get raises CallError("{path} is not a file"), and
+// CallError defaults its errno to EFAULT, so the job error text carries the
+// "is not a file" reason. The match is scoped to that reason on purpose: a
+// blanket EFAULT match would also catch unrelated EFAULT-bearing failures
+// (for example a permission oddity, a special file, or a directory) and map
+// them to ErrNotFound, which the reconciler reads as "absent, safe to
+// overwrite". See docs/contract.md, which records this exact scoping.
 func isFileMissing(jobErr string) bool {
-	return strings.Contains(jobErr, "is not a file") || strings.Contains(jobErr, "EFAULT")
+	return strings.Contains(jobErr, "is not a file")
 }
 
 // WriteFile uploads content to path via the supported multipart

@@ -488,26 +488,149 @@ func TestReconcileCreateDeployFailureIsRetried(t *testing.T) {
 	}
 }
 
-func TestReconcileStoppedAppWritesWithoutRedeploy(t *testing.T) {
+func TestReconcileCreateCrashedFailsNotConverged(t *testing.T) {
+	f, rec := ownedFixture(t)
+	delete(f.apps, testApp)
+	f.createState = truenas.AppStateCrashed
+
+	// A fresh app whose create job succeeds but settles CRASHED is a failed
+	// apply, not a convergence: the revision must not be recorded as applied.
+	res, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected an error when the created app settles CRASHED")
+	}
+	if !strings.Contains(err.Error(), "CRASHED") {
+		t.Errorf("error = %v, want a CRASHED create failure", err)
+	}
+	if res.Converged {
+		t.Error("Converged = true despite a CRASHED create")
+	}
+	// The app was created and the claim was staged before the mutation, so the
+	// durable state holds a pending claim for the current revision.
+	if _, err := f.FindAppByName(context.Background(), testApp); err != nil {
+		t.Fatalf("app was not created: %v", err)
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || !st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want a pending claim for the current revision", st, ok)
+	}
+}
+
+func TestReconcileCrashedCreateRetriedAcrossInvocations(t *testing.T) {
+	f, rec := ownedFixture(t)
+	delete(f.apps, testApp)
+	f.createState = truenas.AppStateCrashed
+
+	first, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil || first.Converged {
+		t.Fatal("expected a non-converged error on a CRASHED create")
+	}
+	st, _ := readStateRecord(t, f, testTarget())
+	if !st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v, want a pending claim for the current revision", st)
+	}
+
+	// A fresh process retries the pending apply. The app exists and crashes on
+	// a second failed attempt would fail again, so this models the recovery:
+	// the redeploy now succeeds and the apply is recorded.
+	f.mu.Lock()
+	f.apps[testApp].state = truenas.AppStateCrashed
+	f.mu.Unlock()
+	rec2 := newTestReconciler(f)
+	second, err := rec2.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if !second.Converged {
+		t.Error("Converged = false on retry")
+	}
+	want := []Action{{Kind: RedeployAction, App: testApp, Path: testPath}}
+	if !equalActions(second.Actions, want) {
+		t.Errorf("retry Actions = %v, want redeploy only", second.Actions)
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record", st, ok)
+	}
+}
+
+func TestReconcileStoppedAppDefersApplyWithoutRedeploy(t *testing.T) {
 	f, rec := ownedFixture(t)
 	f.mu.Lock()
 	f.apps[testApp].state = truenas.AppStateStopped
 	f.mu.Unlock()
 	f.setFile(testPath, []byte("stale"))
 
+	// An operator-stopped app with drift restores the file but defers the
+	// apply: it is never redeployed, the revision is not recorded as applied,
+	// and the pass reports the deferral instead of claiming convergence.
 	res, err := rec.Reconcile(context.Background(), Target{AppName: testApp, Path: testPath}, testCompose)
-	if err != nil {
-		t.Fatalf("Reconcile: %v", err)
+	if err == nil {
+		t.Fatal("expected a deferral error for an operator-stopped app with drift")
 	}
-	want := []Action{{Kind: WriteFileAction, App: testApp, Path: testPath}}
-	if !equalActions(res.Actions, want) {
-		t.Errorf("Actions = %v, want write only for a stopped app", res.Actions)
+	if !strings.Contains(err.Error(), "operator-stopped") {
+		t.Errorf("error = %v, want operator-stopped deferral", err)
+	}
+	if res.Converged {
+		t.Error("Converged = true for a deferred stopped apply")
+	}
+	if res.FinalState != truenas.AppStateStopped {
+		t.Errorf("FinalState = %q, want STOPPED", res.FinalState)
+	}
+	if string(f.files[testPath]) != string(testCompose) {
+		t.Error("file was not restored")
 	}
 	if f.hasCall("RedeployApp:") {
 		t.Error("stopped app was redeployed")
 	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || !st.Pending {
+		t.Errorf("state = %+v (exists=%v), want a staged pending claim, not an applied record", st, ok)
+	}
+}
+
+func TestReconcileStoppedAppDefersUntilRunning(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.mu.Lock()
+	f.apps[testApp].state = truenas.AppStateStopped
+	f.mu.Unlock()
+	f.setFile(testPath, []byte("stale"))
+
+	// While stopped, the apply is deferred and staged as pending.
+	first, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected a deferral error while the app is stopped")
+	}
+	if first.Converged {
+		t.Error("Converged = true for a deferred stopped apply")
+	}
 	if string(f.files[testPath]) != string(testCompose) {
-		t.Error("file was not restored")
+		t.Fatal("file was not restored while stopped")
+	}
+	st, _ := readStateRecord(t, f, testTarget())
+	if !st.Pending {
+		t.Errorf("state = %+v, want a staged pending claim", st)
+	}
+
+	// The operator starts the app. The next pass completes the deferred apply
+	// with a single redeploy and records it as applied.
+	f.mu.Lock()
+	f.apps[testApp].state = truenas.AppStateRunning
+	f.mu.Unlock()
+	second, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("Reconcile after start: %v", err)
+	}
+	if !second.Converged {
+		t.Error("Converged = false after the app was started")
+	}
+	want := []Action{{Kind: RedeployAction, App: testApp, Path: testPath}}
+	if !equalActions(second.Actions, want) {
+		t.Errorf("Actions = %v, want redeploy only after start", second.Actions)
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record", st, ok)
 	}
 }
 
@@ -881,6 +1004,96 @@ func TestReconcileRedeployJobFailureNotConverged(t *testing.T) {
 	// The file write happened before the redeploy and must remain applied.
 	if string(f.files[testPath]) != string(testCompose) {
 		t.Error("file write was rolled back or never applied")
+	}
+}
+
+func TestReconcileRedeployCrashedFailsNotConverged(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.setFile(testPath, []byte("stale"))
+	f.redeployState = truenas.AppStateCrashed
+
+	// A change-triggered redeploy that settles CRASHED is a failed apply. The
+	// reconciler must not claim convergence for it.
+	res, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected an error when the redeploy settles CRASHED")
+	}
+	if !strings.Contains(err.Error(), "CRASHED") {
+		t.Errorf("error = %v, want a CRASHED redeploy failure", err)
+	}
+	if res.Converged {
+		t.Error("Converged = true despite a CRASHED redeploy")
+	}
+	// The file write landed but the apply was not recorded, so the durable
+	// state holds a pending claim for the current revision.
+	if string(f.files[testPath]) != string(testCompose) {
+		t.Fatal("file write was not applied before the failed redeploy")
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || !st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want a pending claim for the current revision", st, ok)
+	}
+}
+
+func TestReconcileCrashedRedeployRetriedAcrossInvocations(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.setFile(testPath, []byte("stale"))
+	f.redeployState = truenas.AppStateCrashed
+
+	first, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil || first.Converged {
+		t.Fatal("expected a non-converged error on a CRASHED redeploy")
+	}
+	st, _ := readStateRecord(t, f, testTarget())
+	if !st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v, want a pending claim for the current revision", st)
+	}
+
+	// A fresh process (a new reconciler) retries the redeploy, which now
+	// succeeds, and records the apply.
+	f.redeployState = truenas.AppStateRunning
+	rec2 := newTestReconciler(f)
+	second, err := rec2.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if !second.Converged {
+		t.Error("Converged = false on retry")
+	}
+	want := []Action{{Kind: RedeployAction, App: testApp, Path: testPath}}
+	if !equalActions(second.Actions, want) {
+		t.Errorf("retry Actions = %v, want redeploy only", second.Actions)
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record", st, ok)
+	}
+}
+
+func TestReconcileRedeployTransitionalTimeoutKeepsPending(t *testing.T) {
+	f := newFakeClient()
+	f.setFile(testPath, testCompose)
+	f.addApp(testApp, truenas.AppStateRunning, ownedConfig(testPath))
+	f.setFile(testPath, []byte("stale"))
+	// The redeploy leaves the app in a transitional state that never resolves,
+	// so the post-redeploy settle times out. The apply stays pending for a
+	// later retry rather than being recorded as applied.
+	f.redeployState = truenas.AppStateDeploying
+	rec := New(f, Options{SettleTimeout: 30 * time.Millisecond, PollInterval: 2 * time.Millisecond})
+
+	res, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected a settle timeout error")
+	}
+	if res.Converged {
+		t.Error("Converged = true despite a transitional settle timeout")
+	}
+	if !strings.Contains(err.Error(), "settle") {
+		t.Errorf("error = %v, want a settle timeout", err)
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || !st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want a pending claim", st, ok)
 	}
 }
 
