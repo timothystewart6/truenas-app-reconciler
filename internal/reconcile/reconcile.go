@@ -496,27 +496,23 @@ func (r *Reconciler) owned(ctx context.Context, target Target) (bool, error) {
 	return configReferencesPath(cfg, target.Path), nil
 }
 
-// configReferencesPath reports whether a stored app config's Compose include
-// references the given destination path. It is bounded to the
-// custom_compose_config.include field the reconciler sets when it creates an
-// app, so a path that merely appears elsewhere in the config (a label, an
-// environment value, a volume, a comment) is not mistaken for an include and
-// cannot cause a false-positive takeover. A config that does not reference the
-// destination through its include field is not owned, and the reconciler
-// refuses it as ambiguous. The include is matched as a complete,
-// canonicalized dataset path. The exact app.config shape is source-derived
-// and is subject to live qualification; a shape mismatch fails safe by
-// refusing the app rather than taking it over.
+// configReferencesPath reports whether a stored Compose document references
+// the given destination path through its top-level Compose include list.
+// app.config returns the stored compose document verbatim: for custom apps
+// the middleware unwraps custom_compose_config at create time and stores the
+// raw dict, so include sits at the TOP LEVEL of the reply (source-verified
+// against TS-25.10.10; see docs/contract.md). The check is bounded to that
+// single field: a path that merely appears elsewhere in the document (a
+// label, an environment value, a volume, a comment) or under any other key
+// is not mistaken for an include and cannot cause a false-positive takeover.
+// Shapes the supported contract does not prove, including the app.create
+// request envelope (a custom_compose_config wrapper) and scalar or
+// string-form includes, are not owned; the reconciler refuses them as
+// ambiguous rather than guessing. The include is matched as a complete,
+// canonicalized dataset path, so a shape mismatch fails safe by refusing the
+// app rather than taking it over.
 func configReferencesPath(cfg map[string]any, target string) bool {
-	v, ok := cfg["custom_compose_config"]
-	if !ok {
-		return false
-	}
-	m, ok := v.(map[string]any)
-	if !ok {
-		return false
-	}
-	include, ok := m["include"]
+	include, ok := cfg["include"]
 	if !ok {
 		return false
 	}

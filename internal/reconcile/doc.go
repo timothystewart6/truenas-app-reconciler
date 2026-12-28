@@ -11,8 +11,9 @@
 // app after a file change. It never deletes apps or data, never starts an
 // intentionally stopped app, and never takes over an app whose Compose include
 // does not already reference the declared destination path. Ownership is a
-// bounded check of that include field, so a path appearing only elsewhere in
-// the config cannot cause a false-positive takeover. Reconciles that share an
+// bounded check of the top-level include of the stored Compose document that
+// app.config returns verbatim, so a path appearing only elsewhere in the
+// document cannot cause a false-positive takeover. Reconciles that share an
 // app name or a destination path are serialized within a process. Cross-process
 // exclusion is an explicit caller precondition: a caller that can run more than
 // one process for the same target must serialize every shared app name and

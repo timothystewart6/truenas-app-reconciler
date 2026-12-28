@@ -19,13 +19,15 @@ const (
 
 var testCompose = []byte("services:\n  web:\n    image: nginx:alpine\n")
 
-// ownedConfig builds the app config a reconciler-created app carries.
+// ownedConfig builds the app config a reconciler-created app carries: the
+// stored compose document with a top-level include. The app.create request
+// wraps the document in custom_compose_config, but the middleware unwraps it
+// at create time and app.config returns the stored document verbatim
+// (source-verified against TS-25.10.10; see docs/contract.md).
 func ownedConfig(path string) map[string]any {
 	return map[string]any{
-		"custom_compose_config": map[string]any{
-			"include":  []any{path},
-			"services": map[string]any{},
-		},
+		"include":  []any{path},
+		"services": map[string]any{},
 	}
 }
 
@@ -560,16 +562,22 @@ func TestConfigReferencesPath(t *testing.T) {
 		cfg  map[string]any
 		want bool
 	}{
-		{"include as decoded any list", map[string]any{"custom_compose_config": map[string]any{"include": []any{testPath}}}, true},
-		{"include as native string list", map[string]any{"custom_compose_config": map[string]any{"include": []string{testPath}}}, true},
-		{"include list with multiple paths", map[string]any{"custom_compose_config": map[string]any{"include": []any{"/mnt/pool/apps/other/compose.yml", testPath}}}, true},
-		{"include canonicalizes to destination", map[string]any{"custom_compose_config": map[string]any{"include": []any{"/mnt/pool/apps/mytool/../mytool/docker-compose.yml"}}}, true},
-		{"include references a different path", map[string]any{"custom_compose_config": map[string]any{"include": []any{"/mnt/pool/apps/other/compose.yml"}}}, false},
-		{"include is a substring not equal to destination", map[string]any{"custom_compose_config": map[string]any{"include": []any{testPath + ".bak"}}}, false},
-		{"config has no include", map[string]any{"custom_compose_config": map[string]any{"services": map[string]any{}}}, false},
-		{"destination appears only in a label", map[string]any{"custom_compose_config": map[string]any{"services": map[string]any{}}, "labels": map[string]any{"com.example.path": testPath}}, false},
+		{"include as decoded any list", map[string]any{"include": []any{testPath}}, true},
+		{"include as native string list", map[string]any{"include": []string{testPath}}, true},
+		{"include list with multiple paths", map[string]any{"include": []any{"/mnt/pool/apps/other/compose.yml", testPath}}, true},
+		{"include canonicalizes to destination", map[string]any{"include": []any{"/mnt/pool/apps/mytool/../mytool/docker-compose.yml"}}, true},
+		{"include references a different path", map[string]any{"include": []any{"/mnt/pool/apps/other/compose.yml"}}, false},
+		{"include is a substring not equal to destination", map[string]any{"include": []any{testPath + ".bak"}}, false},
+		{"include differs only by case", map[string]any{"include": []any{"/mnt/pool/apps/MyTool/docker-compose.yml"}}, false},
+		{"document has no include", map[string]any{"services": map[string]any{}}, false},
+		{"include is a scalar", map[string]any{"include": testPath}, false},
+		{"destination appears only as a volume", map[string]any{"services": map[string]any{"web": map[string]any{"volumes": []any{testPath + ":/x:ro"}}}}, false},
+		{"destination appears only as an env value", map[string]any{"services": map[string]any{"web": map[string]any{"environment": map[string]any{"P": testPath}}}}, false},
+		{"destination appears only in a label", map[string]any{"services": map[string]any{}, "labels": map[string]any{"com.example.path": testPath}}, false},
 		{"destination appears only as a top-level string", map[string]any{"description": testPath}, false},
-		{"custom_compose_config is not a map", map[string]any{"custom_compose_config": "not-a-map"}, false},
+		{"create-request envelope wrapper is not the stored shape", map[string]any{"custom_compose_config": map[string]any{"include": []any{testPath}, "services": map[string]any{}}}, false},
+		{"string-form compose config", map[string]any{"custom_compose_config_string": "services: {}"}, false},
+		{"include under a different key", map[string]any{"compose_config": map[string]any{"include": []any{testPath}}}, false},
 		{"empty config", map[string]any{}, false},
 	}
 	for _, tc := range cases {
@@ -581,6 +589,114 @@ func TestConfigReferencesPath(t *testing.T) {
 	}
 }
 
+// TestReconcileCreateVerifyAdoptNoOpWithStoredEnvelope is the end-to-end
+// envelope fixture over the version-matched TS-25.10.10 middleware behavior:
+// the create request carries the config wrapped in custom_compose_config, the
+// middleware unwraps it and stores the raw compose document, and app.config
+// replies with that document verbatim (top-level include). A fresh target
+// must converge through create plus verification, a fresh invocation must
+// then adopt the converged target with zero mutations, and the following pass
+// must be a true no-op.
+func TestReconcileCreateVerifyAdoptNoOpWithStoredEnvelope(t *testing.T) {
+	f := newFakeClient()
+	rec := newTestReconciler(f)
+
+	res, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("first pass: %v", err)
+	}
+	if !res.Converged {
+		t.Error("Converged = false, want true")
+	}
+	want := []Action{
+		{Kind: WriteFileAction, App: testApp, Path: testPath},
+		{Kind: CreateAppAction, App: testApp, Path: testPath},
+	}
+	if !equalActions(res.Actions, want) {
+		t.Errorf("Actions = %v, want %v", res.Actions, want)
+	}
+	// The create REQUEST keeps the wrapped envelope: the services document
+	// plus the include list as separate request fields.
+	if f.lastCreate == nil {
+		t.Fatal("CreateApp was not called")
+	}
+	if len(f.lastCreate.Include) != 1 || f.lastCreate.Include[0] != testPath {
+		t.Errorf("create include = %v, want [%s]", f.lastCreate.Include, testPath)
+	}
+	if f.lastCreate.ComposeConfig == nil || f.lastCreate.ComposeConfig["services"] == nil {
+		t.Errorf("create config = %v, want the services document", f.lastCreate.ComposeConfig)
+	}
+	// The STORED config is the unwrapped compose document that app.config
+	// replies with, and it verifies ownership through the top-level include.
+	f.mu.Lock()
+	stored := f.apps[testApp].config
+	f.mu.Unlock()
+	if _, wrapped := stored["custom_compose_config"]; wrapped {
+		t.Errorf("stored config carries the request envelope: %v", stored)
+	}
+	if !configReferencesPath(stored, testPath) {
+		t.Errorf("stored config %v does not verify ownership after create", stored)
+	}
+
+	// A fresh invocation adopts the converged target with zero mutations.
+	rec2 := newTestReconciler(f)
+	before := len(f.callList())
+	res2, err := rec2.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("adoption pass: %v", err)
+	}
+	if !res2.Converged || len(res2.Actions) != 0 {
+		t.Errorf("adoption pass: converged=%v actions=%v, want converged with no actions", res2.Converged, res2.Actions)
+	}
+	for _, c := range f.callList()[before:] {
+		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+			t.Errorf("adoption pass mutated the target: %q", c)
+		}
+	}
+	st, ok := readStateRecord(t, f, testTarget())
+	if !ok || st.Pending || st.Revision != revisionOf(testCompose) {
+		t.Errorf("state = %+v (exists=%v), want applied record after adoption", st, ok)
+	}
+
+	// The next pass is a true no-op.
+	before = len(f.callList())
+	res3, err := rec2.Reconcile(context.Background(), testTarget(), testCompose)
+	if err != nil {
+		t.Fatalf("no-op pass: %v", err)
+	}
+	if !res3.Converged || len(res3.Actions) != 0 {
+		t.Errorf("no-op pass: converged=%v actions=%v, want converged with no actions", res3.Converged, res3.Actions)
+	}
+	for _, c := range f.callList()[before:] {
+		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+			t.Errorf("no-op pass wrote or mutated: %q", c)
+		}
+	}
+}
+
+// TestReconcileWrappedEnvelopeConfigRefused keeps the fail-safe boundary: the
+// custom_compose_config wrapper is the app.create REQUEST envelope, not the
+// stored app.config shape the supported contract proves. A config carrying
+// only the wrapped form is unproven and must be refused as ambiguous with
+// zero mutations, never taken over.
+func TestReconcileWrappedEnvelopeConfigRefused(t *testing.T) {
+	f := newFakeClient()
+	f.setFile(testPath, testCompose)
+	f.addApp(testApp, truenas.AppStateRunning, map[string]any{
+		"custom_compose_config": map[string]any{
+			"include":  []any{testPath},
+			"services": map[string]any{},
+		},
+	})
+	rec := newTestReconciler(f)
+
+	_, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("flow = (%v), want ambiguous-app refusal for the wrapped envelope", err)
+	}
+	assertNoAppMutation(t, f)
+}
+
 func TestReconcileFalsePositiveConfigRefused(t *testing.T) {
 	f, rec := ownedFixture(t)
 	// The destination path appears in the config only as a label value, while
@@ -588,11 +704,9 @@ func TestReconcileFalsePositiveConfigRefused(t *testing.T) {
 	// would treat this app as owned; the bounded include check must not.
 	f.mu.Lock()
 	f.apps[testApp].config = map[string]any{
-		"custom_compose_config": map[string]any{
-			"include":  []any{"/mnt/pool/apps/other/docker-compose.yml"},
-			"services": map[string]any{},
-		},
-		"labels": map[string]any{"com.example.destination": testPath},
+		"include":  []any{"/mnt/pool/apps/other/docker-compose.yml"},
+		"services": map[string]any{},
+		"labels":   map[string]any{"com.example.destination": testPath},
 	}
 	f.mu.Unlock()
 	f.setFile(testPath, []byte("stale"))
@@ -621,10 +735,8 @@ func TestReconcileSameAppAliasSerialized(t *testing.T) {
 	pathA := "/mnt/pool/apps/mytool/a.yml"
 	pathB := "/mnt/pool/apps/mytool/b.yml"
 	f.addApp(testApp, truenas.AppStateRunning, map[string]any{
-		"custom_compose_config": map[string]any{
-			"include":  []any{pathA, pathB},
-			"services": map[string]any{},
-		},
+		"include":  []any{pathA, pathB},
+		"services": map[string]any{},
 	})
 	f.setFile(pathA, []byte("stale-a"))
 	f.setFile(pathB, []byte("stale-b"))
@@ -673,10 +785,10 @@ func TestReconcileSameDestinationAliasSerialized(t *testing.T) {
 	f := newFakeClient()
 	shared := "/mnt/pool/apps/shared/compose.yml"
 	f.addApp("app-one", truenas.AppStateRunning, map[string]any{
-		"custom_compose_config": map[string]any{"include": []any{shared}, "services": map[string]any{}},
+		"include": []any{shared}, "services": map[string]any{},
 	})
 	f.addApp("app-two", truenas.AppStateRunning, map[string]any{
-		"custom_compose_config": map[string]any{"include": []any{shared}, "services": map[string]any{}},
+		"include": []any{shared}, "services": map[string]any{},
 	})
 	f.setFile(shared, []byte("stale"))
 	f.gate = make(chan struct{})

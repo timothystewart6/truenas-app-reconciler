@@ -15,7 +15,11 @@ import (
 // semantics of the TrueNAS middleware: a table of apps, a table of files,
 // job handles that WaitJob polls, and failure and concurrency injection. It
 // records every call so tests can assert which mutations were or were not
-// performed.
+// performed. CreateApp mirrors the middleware envelope for custom apps: the
+// request carries the config wrapped in custom_compose_config, the middleware
+// unwraps it and stores the raw compose document, and AppConfig returns that
+// stored document verbatim, with include at the top level (source-verified
+// against TS-25.10.10; see docs/contract.md).
 type fakeClient struct {
 	mu    sync.Mutex
 	apps  map[string]*fakeApp
@@ -204,7 +208,8 @@ func (f *fakeClient) CreateApp(ctx context.Context, req truenas.CreateAppRequest
 		for _, p := range req.Include {
 			inc = append(inc, p)
 		}
-		f.apps[req.Name] = &fakeApp{state: truenas.AppStateDeploying, config: map[string]any{"custom_compose_config": map[string]any{"include": inc}}}
+		// The registration stores the unwrapped compose document.
+		f.apps[req.Name] = &fakeApp{state: truenas.AppStateDeploying, config: map[string]any{"include": inc}}
 		f.mu.Unlock()
 		return f.newJob(truenas.JobFailed, "create deploy failed"), nil
 	}
@@ -219,7 +224,10 @@ func (f *fakeClient) CreateApp(ctx context.Context, req truenas.CreateAppRequest
 		}
 		cfg["include"] = inc
 	}
-	f.apps[req.Name] = &fakeApp{state: f.createState, config: map[string]any{"custom_compose_config": cfg}}
+	// The middleware unwraps custom_compose_config and stores the raw compose
+	// document; app.config returns it verbatim, so the stored config carries
+	// include at the top level rather than under a wrapper key.
+	f.apps[req.Name] = &fakeApp{state: f.createState, config: cfg}
 	f.mu.Unlock()
 	return f.newJob(truenas.JobSuccess, ""), nil
 }
