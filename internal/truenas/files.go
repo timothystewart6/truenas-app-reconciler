@@ -117,15 +117,17 @@ func (c *Client) ReadFile(ctx context.Context, path string) (io.ReadCloser, erro
 	}
 	var out []json.RawMessage
 	if err := json.Unmarshal(raw, &out); err != nil || len(out) != 2 {
-		return nil, fmt.Errorf("truenas: core.download: unexpected result shape: %s", string(raw))
+		// The raw reply is untrusted server content and may carry the
+		// single-use download URL with its auth token, so it is never echoed.
+		return nil, errors.New("truenas: core.download: unexpected result shape")
 	}
 	var jobID int
 	if err := json.Unmarshal(out[0], &jobID); err != nil {
-		return nil, fmt.Errorf("truenas: core.download: unexpected job id: %w", err)
+		return nil, errors.New("truenas: core.download: unexpected job id")
 	}
 	var dlURL string
 	if err := json.Unmarshal(out[1], &dlURL); err != nil {
-		return nil, fmt.Errorf("truenas: core.download: unexpected download url: %w", err)
+		return nil, errors.New("truenas: core.download: unexpected download URL")
 	}
 
 	// Wait for the download job on the transfer session that owns it.
@@ -140,7 +142,15 @@ func (c *Client) ReadFile(ctx context.Context, path string) (io.ReadCloser, erro
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.urlFor(c.transfer, dlURL), nil)
+	// Resolve the download URL against the transfer base and reject anything
+	// that is not an absolute http(s) target before building the request.
+	// A malformed or wrong-scheme URL from the server is reported without
+	// echoing it, because it carries the single-use auth token.
+	dl, err := c.transfer.baseURL.Parse(dlURL)
+	if err != nil || (dl.Scheme != "http" && dl.Scheme != "https") || dl.Host == "" {
+		return nil, errors.New("truenas: core.download returned an unusable download URL")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, dl.String(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("truenas: build download request: %w", err)
 	}

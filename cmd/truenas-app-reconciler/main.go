@@ -132,6 +132,17 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 		Files:    files,
 		External: external,
 	}
+	// Validate the target through the library's single source of truth before
+	// constructing a client, so an invalid target is a usage error reported
+	// before any TrueNAS call.
+	opts := reconcile.Options{
+		AllowedRoot:   *allowedRoot,
+		SettleTimeout: *settleTimeout,
+	}
+	if err := target.Validate(opts); err != nil {
+		fmt.Fprintf(stderr, "%s\n", err)
+		return exitUsage
+	}
 	client, err := truenas.New(truenas.Config{
 		BaseURL:    baseURL,
 		APIVersion: getenv("TRUENAS_API_VERSION"),
@@ -144,10 +155,7 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 	}
 	defer client.Close()
 
-	reconciler := reconcile.New(client, reconcile.Options{
-		AllowedRoot:   *allowedRoot,
-		SettleTimeout: *settleTimeout,
-	})
+	reconciler := reconcile.New(client, opts)
 	res, err := reconciler.Reconcile(ctx, target, desired)
 	if err != nil {
 		// Cancellation is a failed run: report it distinctly so an operator or

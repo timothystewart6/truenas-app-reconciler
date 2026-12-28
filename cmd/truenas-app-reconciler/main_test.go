@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -400,5 +401,67 @@ func TestBinaryEndToEndExitCodes(t *testing.T) {
 	code, out, errOut = runBinary()
 	if code != 0 || !strings.Contains(out, "no changes") || errOut != "" {
 		t.Fatalf("repeat run: code = %d, stdout = %q, stderr = %q", code, out, errOut)
+	}
+}
+
+func TestRunInvalidTargetExitsUsageWithoutAPICall(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	composePath := writeCompose(t, testCompose)
+	env := testEnv(f, "test-api-key")
+	var stdout, stderr strings.Builder
+
+	cases := [][]string{
+		// Invalid app name against the middleware rules.
+		{"-app", "BAD_NAME", "-path", testDest, "-compose", composePath},
+		// Non-canonical destination path.
+		{"-app", testApp, "-path", "/mnt/pool/apps/mytool/../mytool/docker-compose.yml", "-compose", composePath},
+		// Managed file duplicating the destination.
+		{"-app", testApp, "-path", testDest, "-compose", composePath, "-managed-file", testDest + "=" + composePath},
+	}
+	for _, args := range cases {
+		stdout.Reset()
+		stderr.Reset()
+		code := run(context.Background(), &stdout, &stderr, args, env)
+		if code != exitUsage {
+			t.Errorf("args %v: exit code = %d, want 2; stderr: %s", args, code, stderr.String())
+			continue
+		}
+		if !strings.Contains(stderr.String(), "invalid target") {
+			t.Errorf("args %v: stderr = %q, want the invalid-target report", args, stderr.String())
+		}
+	}
+	// Validation happens through the library before any client construction,
+	// so no TrueNAS call may have been made.
+	if log := f.callLog(); len(log) != 0 {
+		t.Errorf("invalid target reached the API: %v", log)
+	}
+}
+
+func TestRunDownloadTokenStaysOutOfStderr(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	// A malformed download URL carrying a synthetic single-use token must
+	// never reach operator output, even on failure.
+	jobID := f.addJob("SUCCESS", "")
+	f.setDownloadResult(json.RawMessage(`[` +
+		fmt.Sprintf(`%d`, jobID) +
+		`, "http://[::1]:namedport/_download/abc?auth_token=SYNTHETIC-CLI-TOKEN"]`))
+	composePath := writeCompose(t, testCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	if code != exitFailed {
+		t.Fatalf("exit code = %d, want 1; stdout: %s", code, stdout.String())
+	}
+	if stdout.String() != "" {
+		t.Errorf("stdout = %q, want no outcome on failure", stdout.String())
+	}
+	out := stderr.String()
+	if !strings.Contains(out, "unusable download URL") {
+		t.Errorf("stderr = %q, want the unusable-URL report", out)
+	}
+	if strings.Contains(out, "SYNTHETIC-CLI-TOKEN") {
+		t.Errorf("stderr = %q, the download token was echoed", out)
 	}
 }

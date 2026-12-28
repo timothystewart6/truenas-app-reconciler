@@ -32,8 +32,9 @@ type fakeMiddleware struct {
 	calls []string
 
 	nextJob        int
-	redeployJobErr string // when set, app.redeploy jobs fail with this message
-	rpcErrTemplate string // when set, app.query fails with this RPC error message
+	redeployJobErr string          // when set, app.redeploy jobs fail with this message
+	rpcErrTemplate string          // when set, app.query fails with this RPC error message
+	downloadResult json.RawMessage // when set, core.download returns this raw result
 }
 
 type fakeApp struct {
@@ -117,6 +118,13 @@ func (f *fakeMiddleware) setRPCErr(msg string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.rpcErrTemplate = msg
+}
+
+// setDownloadResult overrides the core.download result with raw JSON.
+func (f *fakeMiddleware) setDownloadResult(raw json.RawMessage) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.downloadResult = raw
 }
 
 func (f *fakeMiddleware) record(method string) {
@@ -261,6 +269,12 @@ func (f *fakeMiddleware) dispatch(req *rpcRequest) *rpcResponse {
 	case "core.download":
 		// core.download runs filesystem.get as a job and answers with the job
 		// id and a single-use download URL.
+		f.mu.Lock()
+		override := f.downloadResult
+		f.mu.Unlock()
+		if override != nil {
+			return ok(override)
+		}
 		var params []json.RawMessage
 		if err := json.Unmarshal(req.Params, &params); err != nil || len(params) < 2 {
 			return ok([]any{0, ""})

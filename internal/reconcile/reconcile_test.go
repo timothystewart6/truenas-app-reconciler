@@ -1356,6 +1356,32 @@ func TestValidateTargetAcceptsValid(t *testing.T) {
 	}
 }
 
+func TestTargetValidateWrapsInvalidTargetSentinel(t *testing.T) {
+	// A caller can validate before constructing a client and report the
+	// failure as a usage error via the sentinel, without parsing messages.
+	err := (Target{AppName: "MyTool", Path: testPath}).Validate(Options{})
+	if err == nil {
+		t.Fatal("Validate() = nil, want an invalid-target error")
+	}
+	if !errors.Is(err, ErrInvalidTarget) {
+		t.Errorf("Validate() error %v does not wrap ErrInvalidTarget", err)
+	}
+	if !strings.Contains(err.Error(), "invalid target") {
+		t.Errorf("Validate() error = %q, want the invalid-target report", err.Error())
+	}
+	// A valid target validates cleanly through the same entry point.
+	if err := (Target{AppName: testApp, Path: testPath}).Validate(Options{}); err != nil {
+		t.Errorf("Validate() on a valid target = %v, want nil", err)
+	}
+	// Reconcile reports the same sentinel for an invalid target.
+	f := newFakeClient()
+	rec := New(f, Options{})
+	_, err = rec.Reconcile(context.Background(), Target{AppName: "1tool", Path: testPath}, testCompose)
+	if !errors.Is(err, ErrInvalidTarget) {
+		t.Errorf("Reconcile() error %v does not wrap ErrInvalidTarget", err)
+	}
+}
+
 func equalActions(got, want []Action) bool {
 	if len(got) != len(want) {
 		return false

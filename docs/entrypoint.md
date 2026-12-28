@@ -41,13 +41,13 @@ The invocation boundary maps the marker onto the reconciler's external signal: t
 
 ## Output and exit codes
 
-Success prints a human-readable outcome on stdout: `converged ... no changes` for a converged no-op, otherwise one `applied: <kind> <target>` line per mutation followed by the converged line with the final app state. Failure prints `reconcile: failed: ...` or `reconcile: cancelled: ...` on stderr and prints no outcome on stdout.
+Success prints a human-readable outcome on stdout: `converged ... no changes` for a converged no-op, otherwise one `applied: <kind> <target>` line per mutation followed by the converged line with the final app state. Failure prints `reconcile: failed: ...` or `reconcile: cancelled: ...` on stderr and prints no outcome on stdout. A target rejected by the library's own validation (`Target.Validate`, whose errors wrap `ErrInvalidTarget`) is printed as-is and exits 2 before any TrueNAS call.
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | The target is verified converged. |
 | 1 | The reconcile failed against TrueNAS or the run was cancelled (SIGINT or SIGTERM). The applied state was not claimed and a later invocation recovers through the durable pending claim. |
-| 2 | The invocation was invalid: bad flags, missing configuration, or an unreadable local input file, before any TrueNAS call. |
+| 2 | The invocation was invalid: bad flags, missing configuration, an unreadable local input file, or a target rejected by library validation, before any TrueNAS call. |
 
 ## Secret handling
 
