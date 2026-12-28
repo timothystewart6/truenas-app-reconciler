@@ -573,6 +573,79 @@ func TestReadFileNonMissingEfaultDoesNotMapToNotFound(t *testing.T) {
 	}
 }
 
+// The core.download reply carries a single-use download URL with an auth
+// token. Malformed or unexpected replies and URLs must never be echoed into
+// errors, so a token cannot leak into logs or operator output.
+func TestReadFileBadResultShapeDoesNotLeakToken(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	srv.dispatchFn = func(req *rpcRequest) (*rpcResponse, bool) {
+		if req.Method == "core.download" {
+			return success(req.ID, json.RawMessage(`{"auth_token":"SYNTHETIC-N3-SHAPE"}`)), true
+		}
+		return srv.dispatch(req)
+	}
+	_, err := c.ReadFile(context.Background(), "/mnt/tank/apps/reconciler-test/docker-compose.yaml")
+	if err == nil {
+		t.Fatal("expected an error for an unexpected core.download result")
+	}
+	if !strings.Contains(err.Error(), "unexpected result shape") {
+		t.Errorf("error = %q, want the result-shape report", err.Error())
+	}
+	if strings.Contains(err.Error(), "SYNTHETIC-N3-SHAPE") {
+		t.Errorf("error = %q, the raw reply was echoed", err.Error())
+	}
+}
+
+func TestReadFileUnexpectedJobIDDoesNotLeakToken(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	srv.dispatchFn = func(req *rpcRequest) (*rpcResponse, bool) {
+		if req.Method == "core.download" {
+			return success(req.ID, json.RawMessage(`["not-an-id", "https://truenas.invalid/_download/abc?auth_token=***"]`)), true
+		}
+		return srv.dispatch(req)
+	}
+	_, err := c.ReadFile(context.Background(), "/mnt/tank/apps/reconciler-test/docker-compose.yaml")
+	if err == nil {
+		t.Fatal("expected an error for an unexpected job id")
+	}
+	if !strings.Contains(err.Error(), "unexpected job id") {
+		t.Errorf("error = %q, want the job-id report", err.Error())
+	}
+	if strings.Contains(err.Error(), "SYNTHETIC-N3-JOB") {
+		t.Errorf("error = %q, the download URL was echoed", err.Error())
+	}
+}
+
+func TestReadFileUnusableDownloadURLDoesNotLeakToken(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	srv.setJob(104, "SUCCESS", "")
+	srv.dispatchFn = func(req *rpcRequest) (*rpcResponse, bool) {
+		if req.Method == "core.download" {
+			return success(req.ID, json.RawMessage(`[104, "http://[::1]:namedport/_download/abc?auth_token=***"]`)), true
+		}
+		return srv.dispatch(req)
+	}
+	_, err := c.ReadFile(context.Background(), "/mnt/tank/apps/reconciler-test/docker-compose.yaml")
+	if err == nil {
+		t.Fatal("expected an error for an unusable download URL")
+	}
+	if !strings.Contains(err.Error(), "unusable download URL") {
+		t.Errorf("error = %q, want the unusable-URL report", err.Error())
+	}
+	if strings.Contains(err.Error(), "SYNTHETIC-N3-URL") {
+		t.Errorf("error = %q, the download URL was echoed", err.Error())
+	}
+}
+
 func TestWriteFileJobOwnedByTransferIdentity(t *testing.T) {
 	srv := newMockServer(t)
 	c, _ := New(testConfig(t, srv))

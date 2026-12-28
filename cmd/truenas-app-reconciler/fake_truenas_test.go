@@ -1,0 +1,425 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/coder/websocket"
+)
+
+// fakeMiddleware is a local fake of the verified SCALE middleware contract,
+// just enough for the entry point to run end to end: the JSON-RPC WebSocket
+// endpoint with auth.login_ex, app.query, app.config, app.create,
+// app.redeploy, core.get_jobs, core.job_wait, and core.download, plus the
+// HTTPS multipart /_upload and the token download route. It keeps real state
+// for apps and files, records mutation calls, and supports failure injection.
+// It is test-only and never contacts a real system.
+type fakeMiddleware struct {
+	*httptest.Server
+
+	mu    sync.Mutex
+	apps  map[string]fakeApp
+	files map[string][]byte
+	jobs  map[int]fakeJob
+	calls []string
+
+	nextJob        int
+	redeployJobErr string          // when set, app.redeploy jobs fail with this message
+	rpcErrTemplate string          // when set, app.query fails with this RPC error message
+	downloadResult json.RawMessage // when set, core.download returns this raw result
+}
+
+type fakeApp struct {
+	state  string
+	config map[string]any
+}
+
+type fakeJob struct {
+	state  string
+	errMsg string
+}
+
+func newFakeMiddleware(t *testing.T) *fakeMiddleware {
+	t.Helper()
+	f := &fakeMiddleware{
+		apps:    map[string]fakeApp{},
+		files:   map[string][]byte{},
+		jobs:    map[int]fakeJob{},
+		nextJob: 100,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/current", f.handleWS)
+	mux.HandleFunc("/_upload", f.handleUpload)
+	mux.HandleFunc("/_download/", f.handleDownload)
+	f.Server = httptest.NewServer(mux)
+	t.Cleanup(f.Close)
+	return f
+}
+
+// setApp installs an app row with the given state and stored config.
+func (f *fakeMiddleware) setApp(name, state string, config map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.apps[name] = fakeApp{state: state, config: config}
+}
+
+// setFile seeds dataset file content.
+func (f *fakeMiddleware) setFile(path string, content []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.files[path] = content
+}
+
+// getFile returns the stored content of a dataset path.
+func (f *fakeMiddleware) getFile(path string) ([]byte, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	content, ok := f.files[path]
+	return content, ok
+}
+
+// callsFor returns the recorded method calls.
+func (f *fakeMiddleware) callsFor(method string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls {
+		if c == method {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// callLog returns a copy of the recorded calls.
+func (f *fakeMiddleware) callLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+// setRedeployErr injects a redeploy job failure message.
+func (f *fakeMiddleware) setRedeployErr(msg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.redeployJobErr = msg
+}
+
+// setRPCErr injects an app.query RPC error message.
+func (f *fakeMiddleware) setRPCErr(msg string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rpcErrTemplate = msg
+}
+
+// setDownloadResult overrides the core.download result with raw JSON.
+func (f *fakeMiddleware) setDownloadResult(raw json.RawMessage) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.downloadResult = raw
+}
+
+func (f *fakeMiddleware) record(method string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, method)
+}
+
+func (f *fakeMiddleware) addJob(state, errMsg string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextJob++
+	id := f.nextJob
+	f.jobs[id] = fakeJob{state: state, errMsg: errMsg}
+	return id
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      int64           `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      *int64          `json:"id,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (f *fakeMiddleware) handleWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer conn.CloseNow()
+	for {
+		_, data, err := conn.Read(context.Background())
+		if err != nil {
+			return
+		}
+		var req rpcRequest
+		if err := json.Unmarshal(data, &req); err != nil {
+			continue
+		}
+		f.record(req.Method)
+		resp := f.dispatch(&req)
+		if resp == nil {
+			continue
+		}
+		out, err := json.Marshal(resp)
+		if err != nil {
+			continue
+		}
+		if err := conn.Write(context.Background(), websocket.MessageText, out); err != nil {
+			return
+		}
+	}
+}
+
+func (f *fakeMiddleware) dispatch(req *rpcRequest) *rpcResponse {
+	id := req.ID
+	ok := func(result any) *rpcResponse {
+		data, _ := json.Marshal(result)
+		return &rpcResponse{JSONRPC: "2.0", ID: &id, Result: data}
+	}
+	switch req.Method {
+	case "auth.login_ex":
+		return ok(map[string]any{
+			"response_type": "SUCCESS",
+			"user_info":     map[string]any{"username": "reconciler", "groups": []any{}},
+		})
+	case "app.query":
+		f.mu.Lock()
+		rpcErr := f.rpcErrTemplate
+		f.mu.Unlock()
+		if rpcErr != "" {
+			return &rpcResponse{JSONRPC: "2.0", ID: &id, Error: &rpcError{Code: -32603, Message: rpcErr}}
+		}
+		var params []json.RawMessage
+		if err := json.Unmarshal(req.Params, &params); err != nil || len(params) == 0 {
+			return ok([]any{})
+		}
+		name := paramNameFilter(params[0])
+		f.mu.Lock()
+		app, found := f.apps[name]
+		f.mu.Unlock()
+		if !found {
+			return ok([]any{})
+		}
+		return ok([]any{map[string]any{
+			"name":             name,
+			"state":            app.state,
+			"active_workloads": map[string]any{"containers": 1, "container_details": []any{}},
+		}})
+	case "app.config":
+		var params []string
+		if err := json.Unmarshal(req.Params, &params); err != nil || len(params) == 0 {
+			return ok(map[string]any{})
+		}
+		f.mu.Lock()
+		app, found := f.apps[params[0]]
+		f.mu.Unlock()
+		if !found {
+			return ok(map[string]any{})
+		}
+		return ok(app.config)
+	case "app.create":
+		var params []map[string]any
+		if err := json.Unmarshal(req.Params, &params); err != nil || len(params) == 0 {
+			return ok(0)
+		}
+		payload := params[0]
+		name, _ := payload["app_name"].(string)
+		config, _ := payload["custom_compose_config"].(map[string]any)
+		if config == nil {
+			config = map[string]any{}
+		}
+		f.setApp(name, "RUNNING", config)
+		return ok(f.addJob("SUCCESS", ""))
+	case "app.redeploy":
+		f.mu.Lock()
+		jobErr := f.redeployJobErr
+		f.mu.Unlock()
+		if jobErr != "" {
+			return ok(f.addJob("FAILED", jobErr))
+		}
+		return ok(f.addJob("SUCCESS", ""))
+	case "core.get_jobs":
+		return ok(f.jobsResult(req))
+	case "core.job_wait":
+		// The verified legacy_jobs=true behavior: core.job_wait is itself a
+		// job method and answers with a wrapper job id immediately.
+		wrapper := f.addJob("RUNNING", "")
+		return ok(wrapper)
+	case "core.download":
+		// core.download runs filesystem.get as a job and answers with the job
+		// id and a single-use download URL.
+		f.mu.Lock()
+		override := f.downloadResult
+		f.mu.Unlock()
+		if override != nil {
+			return ok(override)
+		}
+		var params []json.RawMessage
+		if err := json.Unmarshal(req.Params, &params); err != nil || len(params) < 2 {
+			return ok([]any{0, ""})
+		}
+		var args []string
+		if err := json.Unmarshal(params[1], &args); err != nil || len(args) == 0 {
+			return ok([]any{0, ""})
+		}
+		path := args[0]
+		f.mu.Lock()
+		_, found := f.files[path]
+		f.mu.Unlock()
+		if !found {
+			jobID := f.addJob("FAILED", fmt.Sprintf("%s is not a file", path))
+			return ok([]any{jobID, "/_download/missing?auth_token=***"})
+		}
+		jobID := f.addJob("SUCCESS", "")
+		dlURL := "/_download/" + url.PathEscape(path) + "?auth_token=***"
+		return ok([]any{jobID, dlURL})
+	}
+	return &rpcResponse{JSONRPC: "2.0", ID: &id, Error: &rpcError{Code: -32601, Message: "method not found: " + req.Method}}
+}
+
+// paramNameFilter extracts the name equality filter value, if present.
+func paramNameFilter(raw json.RawMessage) string {
+	var filters []json.RawMessage
+	if err := json.Unmarshal(raw, &filters); err != nil {
+		return ""
+	}
+	for _, filter := range filters {
+		var clause []string
+		if err := json.Unmarshal(filter, &clause); err != nil || len(clause) != 3 {
+			continue
+		}
+		if clause[0] == "name" && clause[1] == "=" {
+			return clause[2]
+		}
+	}
+	return ""
+}
+
+// jobsResult answers core.get_jobs from the job table, honoring the verified
+// [[["id","=",ID]]] filter shape.
+func (f *fakeMiddleware) jobsResult(req *rpcRequest) []any {
+	var params []json.RawMessage
+	if err := json.Unmarshal(req.Params, &params); err != nil || len(params) == 0 {
+		return []any{}
+	}
+	var filterList []json.RawMessage
+	if err := json.Unmarshal(params[0], &filterList); err != nil || len(filterList) == 0 {
+		return []any{}
+	}
+	var clause []json.RawMessage
+	if err := json.Unmarshal(filterList[0], &clause); err != nil || len(clause) != 3 {
+		return []any{}
+	}
+	var wantID int
+	if err := json.Unmarshal(clause[2], &wantID); err != nil {
+		return []any{}
+	}
+	f.mu.Lock()
+	job, found := f.jobs[wantID]
+	f.mu.Unlock()
+	if !found {
+		return []any{}
+	}
+	entry := map[string]any{
+		"id":       wantID,
+		"state":    job.state,
+		"progress": map[string]any{"percent": 100.0, "description": "done"},
+	}
+	if job.errMsg != "" {
+		entry["error"] = job.errMsg
+	}
+	return []any{entry}
+}
+
+// handleUpload stores the uploaded file through filesystem.put semantics: the
+// multipart data part carries the JSON call metadata and the file part carries
+// the content.
+func (f *fakeMiddleware) handleUpload(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	dataPart, _, err := r.FormFile("data")
+	if err != nil {
+		http.Error(w, "missing data part", http.StatusBadRequest)
+		return
+	}
+	defer dataPart.Close()
+	metaBytes, err := io.ReadAll(dataPart)
+	if err != nil {
+		http.Error(w, "read data part", http.StatusBadRequest)
+		return
+	}
+	var meta struct {
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(metaBytes, &meta); err != nil || meta.Method != "filesystem.put" || len(meta.Params) == 0 {
+		http.Error(w, "unexpected filesystem.put metadata", http.StatusBadRequest)
+		return
+	}
+	var path string
+	if err := json.Unmarshal(meta.Params[0], &path); err != nil || path == "" {
+		http.Error(w, "unexpected filesystem.put path", http.StatusBadRequest)
+		return
+	}
+	filePart, _, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, "missing file part", http.StatusBadRequest)
+		return
+	}
+	defer filePart.Close()
+	content, err := io.ReadAll(filePart)
+	if err != nil {
+		http.Error(w, "read file part", http.StatusBadRequest)
+		return
+	}
+	f.setFile(path, content)
+	jobID := f.addJob("SUCCESS", "")
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"job_id": jobID})
+}
+
+// handleDownload serves the stored content for a filesystem.get download URL.
+func (f *fakeMiddleware) handleDownload(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/_download/")
+	if name == "missing" {
+		http.NotFound(w, r)
+		return
+	}
+	path, err := url.PathUnescape(name)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	f.mu.Lock()
+	content, found := f.files[path]
+	f.mu.Unlock()
+	if !found {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Write(content)
+}

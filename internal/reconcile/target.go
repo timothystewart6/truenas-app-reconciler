@@ -102,6 +102,26 @@ type Options struct {
 	PollInterval time.Duration
 }
 
+// ErrInvalidTarget identifies a target rejected by validation. Errors
+// returned by Target.Validate wrap it, so a caller can report an invalid
+// target as a usage error without parsing messages.
+var ErrInvalidTarget = errors.New("reconcile: invalid target")
+
+// Validate checks the target against the middleware rules and the configured
+// path policy. It is the same validation Reconcile runs before any network
+// call, exposed so a caller can validate a target before constructing a
+// client and report an invalid target before any TrueNAS call. The returned
+// error wraps ErrInvalidTarget.
+func (t Target) Validate(opts Options) error {
+	err := t.validate(opts)
+	if err == nil {
+		return nil
+	}
+	// Every validate message already carries the package prefix; fold it into
+	// the sentinel so the composite reads "reconcile: invalid target: <why>".
+	return fmt.Errorf("%w: %s", ErrInvalidTarget, strings.TrimPrefix(err.Error(), "reconcile: "))
+}
+
 // DefaultSettleTimeout is used when Options.SettleTimeout is zero.
 const DefaultSettleTimeout = 2 * time.Minute
 

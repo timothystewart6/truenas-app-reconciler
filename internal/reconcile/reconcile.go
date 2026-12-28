@@ -196,7 +196,7 @@ func (r *Reconciler) acquireKey(locks map[string]*sync.Mutex, key string) func()
 // and verifies the applied result before recording it. The desired bytes are
 // treated as strictly read-only.
 func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byte) (Result, error) {
-	if err := target.validate(r.opts); err != nil {
+	if err := target.Validate(r.opts); err != nil {
 		return Result{}, err
 	}
 	release := r.lockExclusive(target)
