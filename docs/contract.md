@@ -1,13 +1,12 @@
-# TrueNAS middleware API contract (TAR-1)
+# TrueNAS middleware API contract
 
 Target: TrueNAS SCALE 25.10 (Goldeye). Source-verified against pinned upstream
 tags TS-25.10.10 in `truenas/middleware` and `truenas/webui`, plus
 `tns-project/api_client` commit 7c60e7b. Part of the contract has been
 confirmed against a live TrueNAS SCALE 25.10.10 system (OS build
 TrueNAS-25.10.10, API current advertising schema v25.10.5) under strict TLS
-with read-only and disposable-app qualifications; items still marked
-LIVE-VERIFY await their own evidence. Full sanitized evidence with source
-links lives in the private Kaneo TAR-1 task.
+with read-only and disposable-app tests. See the verification status and open
+items below for the remaining limitations.
 
 ## Endpoint and protocol
 
@@ -152,13 +151,12 @@ listing needs CATALOG_READ.
   `core.subscribe [event]` or consume `collection_update` notifications.
 - The `docker.*` namespace in 25.10 has no raw container API; `docker.status`
   returns {description, status}. Per-container health is not exposed via the
-  API. TAR-3 health semantics need an API-based mechanism or an operator
-  decision. An SSH-based health helper is excluded for this campaign.
+  API. Runtime drift detection must account for this limitation. The reconciler
+  does not use SSH.
 
 ### External compose includes (live-verified)
 
-- The team home-ops pattern creates the app with a config that includes an
-  external dataset file, e.g. `custom_compose_config
+- A custom app can reference an external dataset file, e.g. `custom_compose_config
   {"include":["<abs dataset path>"],"services":{}}`.
 - Source-verified chain: the config is stored, rendered via yaml dump to
   `docker-compose.yaml` under the installed app directory, and re-parsed by
@@ -281,12 +279,12 @@ shutdown ordering does not need to cancel waits.
   missing-file mapping, the pinned `/api/v25.10.5` route, in-flight
   connection failure wrapping, error mapping, concurrent call correlation,
   and close semantics.
-- Exercised live against the production TrueNAS SCALE 25.10.10 system
+- Exercised live against a TrueNAS SCALE 25.10.10 system
   (OS build TrueNAS-25.10.10, API current advertising v25.10.5) over strict
-  TLS with an API-key identity, read-only or on an approved disposable app:
-  app-query exact-name lookup and bounded paged listing (92 apps counted,
-  92 unique paged results, filter present and missing, `active_workloads`
-  returned as an object), job completion status via WaitJob polling to
+  TLS with an API-key identity, read-only or on an authorized disposable app:
+  app-query exact-name lookup and bounded paged listing (complete listing
+  without duplicate results, filters for existing and missing apps,
+  `active_workloads` returned as an object), job completion status via WaitJob polling to
   terminal states, HTTPS file transfer, external Compose include transfer
   and redeploy re-read, and the corrected direct app.update payload.
 - Not yet exercised: `app.update` on a STOPPED app, transfer sizes at the

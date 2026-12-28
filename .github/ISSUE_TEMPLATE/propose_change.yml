@@ -1,0 +1,23 @@
+name: Propose a change
+description: Suggest a feature or improvement.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What would you like to change, and why?
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected outcome
+      description: Describe how it should work and any relevant constraints.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Link relevant issues or examples. Don't include sensitive information.
+    validations:
+      required: false

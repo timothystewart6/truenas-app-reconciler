@@ -1,0 +1,36 @@
+name: Report an issue
+description: Something isn't working as expected.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first. Don't share credentials, secret values, or private infrastructure details. Report vulnerabilities according to the [security policy](https://github.com/timothystewart6/truenas-app-reconciler/blob/main/SECURITY.md).
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened?
+      description: Describe what happened and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: Include the smallest safe reproduction, or describe the conditions if repeating the operation would be unsafe.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Include the helper version or commit and TrueNAS SCALE version.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Additional context
+      description: Include relevant sanitized configuration, logs, and job status.
+    validations:
+      required: false
