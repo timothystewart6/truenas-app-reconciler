@@ -71,7 +71,12 @@ func (t Target) validate(opts Options) error {
 // validatePath enforces the safe-path rules for the destination file before
 // any mutation. The path must be absolute, canonical (no "." or ".." segments,
 // no trailing slash), and not the filesystem root. When a root is configured,
-// the path must live strictly under it.
+// the path must live strictly under it. The path must also not end in the
+// reserved apply-state suffix (stateFileSuffix): the reconciler derives one
+// target's state sidecar from another's destination, so an operator-configured
+// destination that carries the suffix would alias a sidecar and corrupt apply
+// state. Rejecting it up front keeps the destination namespace disjoint from
+// the apply-state namespace.
 //
 // These are syntactic checks only. The middleware API exposes no stat or
 // realpath call, so dataset membership and symlink resolution cannot be
@@ -90,6 +95,9 @@ func validatePath(p, root string) error {
 	}
 	if cleaned == "/" {
 		return errors.New("reconcile: destination path must not be the filesystem root")
+	}
+	if strings.HasSuffix(p, stateFileSuffix) {
+		return fmt.Errorf("reconcile: destination path %q uses the reserved apply-state suffix %q", p, stateFileSuffix)
 	}
 	if root != "" {
 		rootClean := path.Clean(root)

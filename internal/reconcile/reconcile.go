@@ -73,7 +73,9 @@ type Result struct {
 
 // stateFileSuffix is appended to the destination path to form the sidecar
 // apply-state file. The reconciler owns the sidecar; operators manage only the
-// Compose file itself.
+// Compose file itself. The suffix is reserved: no destination path may end in
+// it, so one target's destination can never alias another target's apply-state
+// sidecar.
 const stateFileSuffix = ".reconciler-state"
 
 // applyState is the durable record of the last reconcile pass over a target.

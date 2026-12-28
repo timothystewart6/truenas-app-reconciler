@@ -533,6 +533,27 @@ func TestReconcileAmbiguousAppRefused(t *testing.T) {
 	}
 }
 
+func TestReconcileDestinationInReservedStateNamespaceRejected(t *testing.T) {
+	f, rec := ownedFixture(t)
+	// A destination that carries the reserved apply-state suffix can never be
+	// valid: another target's sidecar is derived from that exact path. The
+	// rejection must happen during validation, before any API call or mutation.
+	sidecar := testPath + stateFileSuffix
+	if sidecar == testPath {
+		t.Fatal("test setup error: sidecar equals destination")
+	}
+	_, err := rec.Reconcile(context.Background(), Target{AppName: testApp, Path: sidecar}, testCompose)
+	if err == nil {
+		t.Fatal("expected rejection for a destination in the reserved apply-state namespace")
+	}
+	if !strings.Contains(err.Error(), "reserved") {
+		t.Errorf("error = %v, want reserved-suffix rejection", err)
+	}
+	if len(f.callList()) != 0 {
+		t.Errorf("reserved destination reached the API: %v", f.callList())
+	}
+}
+
 func TestConfigReferencesPath(t *testing.T) {
 	cases := []struct {
 		name string
@@ -979,6 +1000,8 @@ func TestValidateTargetRejectsInvalid(t *testing.T) {
 		{"dot dot", Target{AppName: testApp, Path: "/mnt/pool/../apps/mytool/compose.yml"}},
 		{"non canonical", Target{AppName: testApp, Path: "/mnt/pool/apps/mytool/../mytool/compose.yml"}},
 		{"filesystem root", Target{AppName: testApp, Path: "/"}},
+		{"reserved state suffix", Target{AppName: testApp, Path: "/mnt/pool/apps/mytool/docker-compose.yml.reconciler-state"}},
+		{"reserved state suffix only", Target{AppName: testApp, Path: "/mnt/pool/apps/mytool/.reconciler-state"}},
 		{"outside root", Target{AppName: testApp, Path: "/mnt/other/compose.yml"}},
 		{"root itself", Target{AppName: testApp, Path: "/mnt/pool/apps"}},
 	}
