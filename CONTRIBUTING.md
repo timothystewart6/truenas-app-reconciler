@@ -6,17 +6,16 @@ Use an isolated topic branch from `main` and the Go version in `go.mod`. Use sco
 
 ## Test your changes
 
-Run these checks from the repository root for Go changes.
+Run local CI from the repository root before opening or updating a PR. Fetch the current base branch first.
 
 ```sh
-gofmt -l .
-go build ./...
-go vet ./...
-go test -race ./...
-git diff --check
+git fetch origin main
+./scripts/ci.sh
 ```
 
-The formatting check should produce no output. Add focused regression tests for behavior changes, including relevant failure cases, and keep existing tests intact. Documentation-only changes need whitespace, link, and metadata checks, not a live deployment.
+The gate checks formatting, builds the Go packages, runs vet and fresh race-enabled tests, and checks both the staged snapshot and the working tree for whitespace errors against the merge base. Use the Go version in `go.mod` and a toolchain that supports the race detector. All checks must pass before submitting a PR for review. Rerun the gate after changes. Use this same command in automated CI.
+
+Add focused tests for new behavior, bug fixes, and regressions, including relevant failure and boundary cases. When practical, show that a regression test fails before the fix and passes afterward. Keep existing tests intact. Explain why no new tests are needed when a change doesn't affect behavior. Documentation-only changes still need local CI and applicable link and metadata checks, not a live deployment.
 
 Use offline fixtures by default. Live API tests require an explicitly authorized TrueNAS target and disposable apps, paths, and synthetic data owned by the test. Within that scope, creation, mutation, fault testing, and cleanup of owned resources are allowed. Never touch unrelated workloads or data. Confirm ownership before cleanup. Validate job outcomes and resulting state, not just API acceptance.
 

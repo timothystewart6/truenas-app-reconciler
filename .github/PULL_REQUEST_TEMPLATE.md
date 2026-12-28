@@ -6,4 +6,4 @@
 
 ## Testing
 
-<!-- Include the checks you actually ran and relevant results or limitations. For app or file mutations, explain disposable-app verification and safety implications. -->
+<!-- Confirm that ./scripts/ci.sh passed locally before opening this PR. Describe tests added or updated, or explain why none were needed. Include relevant results and limitations. For app or file mutations, explain disposable-app verification and safety implications. -->
