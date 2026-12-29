@@ -9,9 +9,9 @@
 // accepted as flags, never logged, and redacted from any error output. The
 // command never reads or writes secret values: externally managed secrets stay
 // under the operator's delivery mechanism, which signals a new revision through
-// the atomic marker file described in docs/entrypoint.md. Packaging into a
-// container and the Doco CD scheduling that invokes this command are separate
-// deliverables.
+// the atomic marker file described in docs/entrypoint.md. The command is
+// packaged into a minimal non-root container, and a documented Doco CD mapping
+// schedules it; see docs/packaging.md and docs/dococd.md.
 package main
 
 import (
@@ -29,10 +29,11 @@ import (
 	"github.com/timothystewart6/truenas-app-reconciler/internal/truenas"
 )
 
-// Exit codes. Zero means the target is verified converged, one means the
-// reconcile failed against TrueNAS or was cancelled, and two means the
-// invocation itself was invalid (bad flags, missing configuration, or an
-// unreadable local input file) before any TrueNAS call.
+// Exit codes. Zero means the target is verified converged or a maintenance
+// pause was reported without any change, one means the reconcile failed
+// against TrueNAS or was cancelled, and two means the invocation itself was
+// invalid (bad flags, missing configuration, or an unreadable local input
+// file) before any TrueNAS call.
 const (
 	exitOK     = 0
 	exitFailed = 1
@@ -70,7 +71,7 @@ Connection settings come from the environment, never from flags:
   TRUENAS_TRANSFER_USERNAME    optional transfer account; defaults to TRUENAS_USERNAME
   TRUENAS_API_VERSION          optional pinned API version, for example 25.10.5
 
-Exit codes: 0 converged, 1 reconcile failed or cancelled, 2 invalid invocation.`
+Exit codes: 0 converged or a reported maintenance pause, 1 reconcile failed or cancelled, 2 invalid invocation.`
 
 // managedFileFlag collects repeated -managed-file DEST=SOURCE values.
 type managedFileFlag []string
