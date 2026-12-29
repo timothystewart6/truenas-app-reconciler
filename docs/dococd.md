@@ -72,21 +72,23 @@ external_secrets:
   of a deployment, so the two services cover the two triggers without
   interfering.
 
-Image availability: Doco CD runs the helper image on its runner, so a real
-deployment needs that image present there. Either publish it to a registry
-Doco CD can pull from, or place it on the runner before the first deployment.
-Building the image by hand on the runner is not a distribution model: a fresh
-host following this mapping has no image and no implicit registry pull, and
-the deployment fails at the pull step.
+Image availability: the helper image is published to public GitHub Container
+Registry as `ghcr.io/timothystewart6/truenas-app-reconciler` for
+`linux/amd64` and `linux/arm64` (see [packaging](packaging.md) for the release
+trigger, platforms, and version pinning). A fresh Doco CD runner following
+this mapping pulls the published image from the registry, so no local build or
+preload step is needed. Pin `<version>` to a release tag; by convention a
+published tag is never re-published, and the release digest is the durable
+identity when you need it.
 
 ```yaml
 x-reconcile: &reconcile
-  image: truenas-app-reconciler:<version>
-  # Never pull from a registry implicitly. Doco CD always pulls when no
-  # pull_policy is set, which fails for a locally preloaded image; with
-  # if_not_present the runner uses the preloaded image and falls back to a
-  # registry pull only when it is absent. Version tags are immutable, so this
-  # is safe.
+  image: ghcr.io/timothystewart6/truenas-app-reconciler:<version>
+  # The image is published to public GHCR, so the runner pulls it from the
+  # registry. if_not_present additionally lets a runner with a preloaded copy
+  # skip the pull and falls back to a registry pull only when it is absent.
+  # Version tags are never re-published by convention, so pinning is safe
+  # either way.
   pull_policy: if_not_present
   # Environment is the only credential channel; the secret value itself comes
   # from external_secrets above and never appears in Git.

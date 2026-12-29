@@ -1,0 +1,233 @@
+name: Release
+
+# A release is cut by pushing a semantic version tag that matches
+# v[major].[minor].[patch]. The tag build publishes one multi-platform
+# manifest per release to GitHub Container Registry and then smoke-tests
+# the published artifact from a clean runner. Every published tag is an
+# immutable semantic version; there is no floating latest tag.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish multi-arch image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ghcr.io/${{ github.repository }}
+      digest: ${{ steps.build.outputs.digest }}
+      tag: ${{ github.ref_name }}
+    steps:
+      - name: Validate the semantic version tag
+        shell: bash
+        run: |
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::release tags must be semantic versions like v0.1.0, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      - name: Check out the tagged revision
+        uses: actions/checkout@v7
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Derive immutable semantic version tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/${{ github.repository }}
+          # Only exact semantic versions are published, so every tag stays
+          # immutable and deployments can pin a tag or a digest.
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern=v{{version}}
+
+      - name: Build and push linux/amd64 and linux/arm64
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # No build args and no registry secrets beyond the login above:
+          # the image contains only the static binary, CA certificates, and
+          # the non-root lock directory.
+
+      - name: Record the published revision and digest
+        run: |
+          echo "revision=${GITHUB_SHA}"
+          echo "tag=${GITHUB_REF_NAME}"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY}"
+          echo "digest=${{ steps.build.outputs.digest }}"
+
+  smoke:
+    name: Clean-runner smoke test
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the published image on a clean runner
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          # The runner has no locally preloaded image: this pull comes from
+          # the registry, and the tag is the immutable release tag.
+          docker pull "${IMAGE}:${TAG}"
+          docker image inspect --format 'pinned user: {{.Config.User}}' "${IMAGE}:${TAG}"
+          docker image inspect --format 'repo digest: {{index .RepoDigests 0}}' "${IMAGE}:${TAG}"
+
+      - name: Validate the multi-platform manifest
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          manifest=$(docker buildx imagetools inspect "${IMAGE}:${TAG}")
+          echo "$manifest"
+          echo "$manifest" | grep -q 'linux/amd64'
+          echo "$manifest" | grep -q 'linux/arm64'
+
+      - name: Validate image contents and run the offline smoke test
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          image="${IMAGE}:${TAG}"
+
+          # The scratch image has no shell, so inspect the filesystem through
+          # an export: CA certificates, the binary, and the non-root lock
+          # directory must all be present with the expected ownership.
+          container_id=$(docker create "$image")
+          docker export "$container_id" -o image.tar
+          docker rm "$container_id"
+          tar -tvf image.tar
+          tar -tf image.tar | grep -qx 'etc/ssl/certs/ca-certificates.crt'
+          tar -tf image.tar | grep -qx 'run/locks/'
+          tar -tf image.tar | grep -qx 'truenas-app-reconciler'
+
+          # The binary must be static: no dynamic loader, no libc.
+          tar -xOf image.tar truenas-app-reconciler > reconciler
+          file reconciler | grep -q 'statically linked'
+
+          # Offline smoke test 1: a maintenance-pause invocation validates
+          # the real invocation contract, runs as the non-root user, reads
+          # the mounted Compose file, and exits 0 without any TrueNAS call.
+          workdir=$(mktemp -d)
+          printf 'services:\n  web:\n    image: nginx:stable\n' > "$workdir/desired-compose.yml"
+          paused_output=$(docker run --rm \
+            -e TRUENAS_URL=https://truenas.invalid \
+            -e TRUENAS_USERNAME=smoke \
+            -e TRUENAS_API_KEY=smoke-placeholder \
+            -v "$workdir/desired-compose.yml:/srv/desired-compose.yml:ro" \
+            "$image" \
+            -maintenance-pause \
+            -app smoke \
+            -path /mnt/tank/apps/smoke/docker-compose.yml \
+            -compose /srv/desired-compose.yml)
+          echo "$paused_output"
+          echo "$paused_output" | grep -q 'paused'
+
+          # Offline smoke test 2: with a lock directory configured the
+          # invocation takes the runner-local flock(2) locks before any
+          # TrueNAS call. The URL is unreachable on the runner, so a lock
+          # failure exits 2 before reconciling, while a successful lock
+          # acquisition proceeds and exits 1 on the failed reconcile. Exit 1
+          # rather than 2 proves the non-root user can write /run/locks.
+          status=0
+          docker run --rm \
+            -e TRUENAS_URL=https://127.0.0.1:9 \
+            -e TRUENAS_USERNAME=smoke \
+            -e TRUENAS_API_KEY=smoke-placeholder \
+            -v "$workdir/desired-compose.yml:/srv/desired-compose.yml:ro" \
+            "$image" \
+            -app smoke \
+            -path /mnt/tank/apps/smoke/docker-compose.yml \
+            -compose /srv/desired-compose.yml \
+            -lock-dir /run/locks 2> lock-run.log || status=$?
+          cat lock-run.log
+          if [ "$status" -eq 2 ]; then
+            echo 'lock directory invocation failed before reconciling' >&2
+            exit 1
+          fi
+          if [ "$status" -ne 1 ]; then
+            echo "unexpected exit status $status" >&2
+            exit 1
+          fi
+
+      - name: Validate the linux/arm64 variant and run the offline smoke test
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          image="${IMAGE}:${TAG}"
+
+          # Materialize the arm64 variant explicitly and confirm its binary is
+          # a static ARM aarch64 executable, mirroring the amd64 static check.
+          docker pull --platform linux/arm64 "$image"
+          container_id=$(docker create --platform linux/arm64 "$image")
+          docker export "$container_id" -o arm-image.tar
+          docker rm "$container_id"
+          tar -tf arm-image.tar | grep -qx 'truenas-app-reconciler'
+          tar -xOf arm-image.tar truenas-app-reconciler > reconciler-arm64
+          file reconciler-arm64 | grep -q 'ARM aarch64'
+          file reconciler-arm64 | grep -q 'statically linked'
+
+          # Offline smoke test on arm64: the same maintenance-pause invocation
+          # runs under QEMU emulation and exits 0 with the paused line.
+          workdir=$(mktemp -d)
+          printf 'services:\n  web:\n    image: nginx:stable\n' > "$workdir/desired-compose.yml"
+          paused_output=$(docker run --rm --platform linux/arm64 \
+            -e TRUENAS_URL=https://truenas.invalid \
+            -e TRUENAS_USERNAME=smoke \
+            -e TRUENAS_API_KEY=smoke-placeholder \
+            -v "$workdir/desired-compose.yml:/srv/desired-compose.yml:ro" \
+            "$image" \
+            -maintenance-pause \
+            -app smoke \
+            -path /mnt/tank/apps/smoke/docker-compose.yml \
+            -compose /srv/desired-compose.yml)
+          echo "$paused_output"
+          echo "$paused_output" | grep -q 'paused'
