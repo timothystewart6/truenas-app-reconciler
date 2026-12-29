@@ -9,9 +9,9 @@
 // accepted as flags, never logged, and redacted from any error output. The
 // command never reads or writes secret values: externally managed secrets stay
 // under the operator's delivery mechanism, which signals a new revision through
-// the atomic marker file described in docs/entrypoint.md. Packaging into a
-// container and the Doco CD scheduling that invokes this command are separate
-// deliverables.
+// the atomic marker file described in docs/entrypoint.md. The command is
+// packaged into a minimal non-root container, and a documented Doco CD mapping
+// schedules it; see docs/packaging.md and docs/dococd.md.
 package main
 
 import (
@@ -29,10 +29,11 @@ import (
 	"github.com/timothystewart6/truenas-app-reconciler/internal/truenas"
 )
 
-// Exit codes. Zero means the target is verified converged, one means the
-// reconcile failed against TrueNAS or was cancelled, and two means the
-// invocation itself was invalid (bad flags, missing configuration, or an
-// unreadable local input file) before any TrueNAS call.
+// Exit codes. Zero means the target is verified converged or a maintenance
+// pause was reported without any change, one means the reconcile failed
+// against TrueNAS or was cancelled, and two means the invocation itself was
+// invalid (bad flags, missing configuration, or an unreadable local input
+// file) before any TrueNAS call.
 const (
 	exitOK     = 0
 	exitFailed = 1
@@ -51,6 +52,12 @@ Flags:
   -managed-file DEST=SOURCE    additionally managed non-secret file, DEST is the
                                absolute dataset path and SOURCE a local file; repeatable
   -allowed-root string         optional dataset root every managed path must live under
+  -maintenance-pause           operator maintenance hold: perform no writes
+                               and no app mutations, report the pause, and exit 0
+  -lock-dir string             optional runner-local directory for cross-process
+                               exclusion locks (one flock(2) per app name and
+                               per managed path, shared by every invocation on
+                               one runner)
   -external-revision-marker string
                                optional path of the atomic external revision marker
                                published by the delivery process (see docs/entrypoint.md)
@@ -64,7 +71,7 @@ Connection settings come from the environment, never from flags:
   TRUENAS_TRANSFER_USERNAME    optional transfer account; defaults to TRUENAS_USERNAME
   TRUENAS_API_VERSION          optional pinned API version, for example 25.10.5
 
-Exit codes: 0 converged, 1 reconcile failed or cancelled, 2 invalid invocation.`
+Exit codes: 0 converged or a reported maintenance pause, 1 reconcile failed or cancelled, 2 invalid invocation.`
 
 // managedFileFlag collects repeated -managed-file DEST=SOURCE values.
 type managedFileFlag []string
@@ -95,6 +102,8 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 	composeSrc := fs.String("compose", "", "local path of the desired Compose file")
 	fs.Var(&managed, "managed-file", "additional managed non-secret file as DEST=SOURCE")
 	allowedRoot := fs.String("allowed-root", "", "optional dataset root for every managed path")
+	lockDir := fs.String("lock-dir", "", "optional runner-local cross-process exclusion lock directory")
+	maintenancePause := fs.Bool("maintenance-pause", false, "operator maintenance hold: make no changes and exit")
 	markerPath := fs.String("external-revision-marker", "", "atomic external revision marker published by the delivery process")
 	settleTimeout := fs.Duration("settle-timeout", 0, "optional bound on waiting for a transitional app to settle")
 	if err := fs.Parse(args); err != nil {
@@ -143,6 +152,28 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 		fmt.Fprintf(stderr, "%s\n", err)
 		return exitUsage
 	}
+	// A maintenance pause is an explicit operator hold: the pass changes
+	// nothing (no file writes, no create, no redeploy) and reports the pause
+	// as a success distinct from convergence. It runs after the ordinary
+	// invocation validation, so an invalid invocation still exits 2 before any
+	// TrueNAS call, and it never reads app state or claims drift.
+	if *maintenancePause {
+		fmt.Fprintf(stdout, "paused: app %q is under a maintenance pause; no files were written and no app state was changed\n", target.AppName)
+		return exitOK
+	}
+	// Cross-process exclusion is a caller precondition of the library. When a
+	// lock directory is configured, take the runner-local flock(2) locks here,
+	// in the library's fixed order, before any TrueNAS call.
+	releaseLocks, err := acquireLocks(ctx, *lockDir, target)
+	if err != nil {
+		if ctx.Err() != nil {
+			fmt.Fprintf(stderr, "reconcile: cancelled: app %q: %s\n", *appName, ctx.Err())
+			return exitFailed
+		}
+		fmt.Fprintf(stderr, "reconcile: %s\n", err)
+		return exitUsage
+	}
+	defer releaseLocks()
 	client, err := truenas.New(truenas.Config{
 		BaseURL:    baseURL,
 		APIVersion: getenv("TRUENAS_API_VERSION"),
