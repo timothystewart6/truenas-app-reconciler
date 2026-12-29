@@ -72,6 +72,13 @@ external_secrets:
   of a deployment, so the two services cover the two triggers without
   interfering.
 
+Image availability: Doco CD runs the helper image on its runner, so a real
+deployment needs that image present there. Either publish it to a registry
+Doco CD can pull from, or place it on the runner before the first deployment.
+Building the image by hand on the runner is not a distribution model: a fresh
+host following this mapping has no image and no implicit registry pull, and
+the deployment fails at the pull step.
+
 ```yaml
 x-reconcile: &reconcile
   image: truenas-app-reconciler:<version>
