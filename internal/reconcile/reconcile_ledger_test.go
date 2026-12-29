@@ -319,3 +319,133 @@ func TestReconcileRuntimeLegacyPendingRecordRetriesNormally(t *testing.T) {
 		t.Errorf("state = %+v, want the claim cleared", st)
 	}
 }
+
+func countCalls(list []string, prefix string) int {
+	n := 0
+	for _, c := range list {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+// F4 path 1: an exhausted ledger, one ordinary failed apply triggered by file
+// drift with unchanged desired bytes, and then converged bytes with persistent
+// judged drift. The generic pending claim must not re-arm an unbounded loop:
+// the exhausted budget governs and later passes make no mutation.
+func TestReconcileRuntimeExhaustedLedgerFileDriftRearmStops(t *testing.T) {
+	f, rec := driftedFixture(t, replicaCompose, truenas.AppStateRunning, runningReplicas("web", 1))
+	setStateRecord(t, f, testTarget(), applyState{
+		Revision:       revisionOf(replicaCompose),
+		RuntimeRepairs: runtimeRepairs{Revision: revisionOf(replicaCompose), Attempts: runtimeRepairAttemptLimit},
+	})
+
+	// One ordinary apply triggered by file drift fails at the redeploy, which
+	// restores the file but leaves a generic pending claim carrying the
+	// exhausted ledger.
+	f.setFile(testPath, []byte("stale"))
+	f.failRedeploy = true
+	if _, err := rec.Reconcile(context.Background(), testTarget(), replicaCompose); err == nil {
+		t.Fatal("expected the ordinary apply to fail at the redeploy")
+	}
+	st, _ := readStateRecord(t, f, testTarget())
+	if !st.Pending || st.RuntimePending || st.RuntimeRepairs.Attempts != runtimeRepairAttemptLimit {
+		t.Fatalf("state = %+v, want a generic pending claim carrying the exhausted ledger", st)
+	}
+	if content := string(f.files[testPath]); content != string(replicaCompose) {
+		t.Fatalf("file = %q, want the desired bytes restored by the failed pass", content)
+	}
+	f.failRedeploy = false
+	redeploysBefore := countCalls(f.callList(), "RedeployApp:")
+	writesBefore := countCalls(f.callList(), "WriteFile:")
+
+	// Persistent judged drift with converged inputs: the budget is exhausted,
+	// so every later pass stops without a redeploy or a write.
+	for i := 0; i < 3; i++ {
+		_, err := rec.Reconcile(context.Background(), testTarget(), replicaCompose)
+		if err == nil || !strings.Contains(err.Error(), "further automatic redeploys are stopped") {
+			t.Fatalf("pass %d: err = %v, want the exhaustion stop", i+2, err)
+		}
+	}
+	if got := countCalls(f.callList(), "RedeployApp:") - redeploysBefore; got != 0 {
+		t.Errorf("%d redeploys after exhaustion, want 0", got)
+	}
+	if got := countCalls(f.callList(), "WriteFile:") - writesBefore; got != 0 {
+		t.Errorf("%d writes after exhaustion, want 0", got)
+	}
+}
+
+// F4 path 2: a legacy generic pending record with persistent judged drift and
+// otherwise current inputs. The first replay dispatches under attempt 1 and
+// enters durable bounded runtime recovery; the cap then governs.
+func TestReconcileRuntimeLegacyPendingDriftEntersBoundedRecovery(t *testing.T) {
+	f, rec := driftedFixture(t, replicaCompose, truenas.AppStateRunning, runningReplicas("web", 1))
+	setStateRecord(t, f, testTarget(), applyState{Revision: revisionOf(replicaCompose), Pending: true})
+
+	// Passes 1-3 each spend one attempt on the persistent drift.
+	for i := 1; i <= runtimeRepairAttemptLimit; i++ {
+		_, err := rec.Reconcile(context.Background(), testTarget(), replicaCompose)
+		if err == nil || !strings.Contains(err.Error(), "still shows runtime drift") {
+			t.Fatalf("pass %d: err = %v, want the failed-repair error", i, err)
+		}
+		st, _ := readStateRecord(t, f, testTarget())
+		if !st.Pending || !st.RuntimePending || st.RuntimeRepairs.Attempts != i {
+			t.Fatalf("after pass %d: state = %+v, want a runtime claim with %d attempts", i, st, i)
+		}
+	}
+	if got := countCalls(f.callList(), "RedeployApp:"); got != runtimeRepairAttemptLimit {
+		t.Errorf("redeploy calls = %d, want %d", got, runtimeRepairAttemptLimit)
+	}
+
+	// The next pass is stopped by the cap with no further mutation.
+	_, err := rec.Reconcile(context.Background(), testTarget(), replicaCompose)
+	if err == nil || !strings.Contains(err.Error(), "further automatic redeploys are stopped") {
+		t.Fatalf("err = %v, want the exhaustion stop", err)
+	}
+	if got := countCalls(f.callList(), "RedeployApp:"); got != runtimeRepairAttemptLimit {
+		t.Errorf("redeploy calls = %d after exhaustion, want %d", got, runtimeRepairAttemptLimit)
+	}
+}
+
+// A generic pending claim with a healthy runtime keeps its confirmation retry:
+// a healthy observation alone does not prove the claimed configuration change
+// was loaded, so the obligation is not erased.
+func TestReconcileRuntimeGenericPendingHealthyStillConfirms(t *testing.T) {
+	f, rec := driftedFixture(t, replicaCompose, truenas.AppStateRunning, runningReplicas("web", 2))
+	setStateRecord(t, f, testTarget(), applyState{Revision: revisionOf(replicaCompose), Pending: true})
+
+	res, err := rec.Reconcile(context.Background(), testTarget(), replicaCompose)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.Converged {
+		t.Error("Converged = false, want the confirmation retry to converge")
+	}
+	if !f.hasCall("RedeployApp:") {
+		t.Error("no redeploy for the pending confirmation obligation")
+	}
+	st, _ := readStateRecord(t, f, testTarget())
+	if st.Pending {
+		t.Errorf("state = %+v, want the claim resolved by the verified retry", st)
+	}
+}
+
+// A generic pending claim with an indeterminate document also keeps its
+// confirmation retry, because the runtime comparison cannot supply a concrete
+// reason either way.
+func TestReconcileRuntimeGenericPendingIndeterminateStillConfirms(t *testing.T) {
+	f, rec := driftedFixture(t, anchorCompose, truenas.AppStateRunning, runningReplicas("web", 1))
+	setStateRecord(t, f, testTarget(), applyState{Revision: revisionOf(anchorCompose), Pending: true})
+
+	res, err := rec.Reconcile(context.Background(), testTarget(), anchorCompose)
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if !res.Converged {
+		t.Error("Converged = false, want the confirmation retry to converge")
+	}
+	if !f.hasCall("RedeployApp:") {
+		t.Error("no redeploy for the pending confirmation obligation")
+	}
+}

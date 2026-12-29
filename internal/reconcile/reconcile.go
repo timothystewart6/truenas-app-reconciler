@@ -455,12 +455,28 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 		return res, fmt.Errorf("reconcile: app %q is CRASHED and runtime coverage was not judged (%s); refusing to claim convergence and making no changes. Inspect the app's containers, and provide a desired Compose document inside the supported subset so a later pass can judge and repair it", target.AppName, reason)
 	}
 
-	// 5e. Bound runtime-only dispatches: a persistently unrecoverable unchanged
+	// replayPending marks a generic pending claim for exactly the current
+	// desired revision and external revision with converged inputs: the only
+	// outstanding obligation is confirming the previously claimed apply. When
+	// judged runtime drift is present, that drift is the sole concrete reason
+	// for an additional redeploy, so the replay is charged to the per-revision
+	// budget like any other runtime dispatch, no matter that the pending
+	// record's provenance is ordinary.
+	replayPending := st.Pending && !st.RuntimePending && st.Revision == rev && st.External == desiredExternal && !needWrite && !externalChanged
+
+	// 5e. Bound runtime dispatches: a persistently unrecoverable unchanged
 	// runtime condition stops further automatic redeploys once the cap is
 	// reached, and a malformed ledger fails closed the same way instead of
-	// silently refilling the budget.
+	// silently refilling the budget. The bound covers a runtime-only pass and
+	// a generic pending replay with current inputs alike, so an ordinary apply
+	// interruption or a legacy sidecar cannot re-arm an unbounded loop. A
+	// genuinely necessary ordinary apply (changed desired or external state,
+	// file drift, or a missing registration) is never bound by the budget, and
+	// a pending replay without judged drift keeps its confirmation retry,
+	// because a healthy observation alone does not prove the claimed
+	// configuration change was loaded.
 	var repairAttempts int
-	if runtimeRepair && runtimeOnly {
+	if runtimeRepair && !needWrite && !externalChanged && (runtimeOnly || replayPending) {
 		attempts, err := st.runtimeAttempts(rev)
 		if err != nil {
 			return res, runtimeMalformedLedgerError(target, err)
@@ -480,10 +496,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 
 	// 7. Apply pass. Claim the apply before the first mutation so an
 	// interruption after any mutation leaves a durable pending record that a
-	// later pass recovers from. A runtime-repair dispatch increments and
-	// persists its budget before the redeploy, so a claim write failure never
-	// dispatches and an interrupted dispatch still spends its attempt.
-	claim := claimRecord(st, rev, desiredExternal, runtimeRepair && runtimeOnly, repairAttempts+1)
+	// later pass recovers from. A runtime-repair dispatch, including a generic
+	// pending replay charged to the budget, increments and persists its budget
+	// before the redeploy, so a claim write failure never dispatches and an
+	// interrupted dispatch still spends its attempt.
+	runtimeDispatch := runtimeRepair && !needWrite && !externalChanged && (runtimeOnly || replayPending)
+	claim := claimRecord(st, rev, desiredExternal, runtimeDispatch, repairAttempts+1)
 	if err := r.writeApplyState(ctx, target, claim); err != nil {
 		return Result{}, err
 	}

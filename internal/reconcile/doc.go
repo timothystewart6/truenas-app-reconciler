@@ -37,9 +37,13 @@
 // app whose detailed coverage was skipped discloses the skip. Runtime-only
 // repair dispatches are bounded per unchanged desired revision: the durable
 // ledger counts dispatches, a runtime-origin pending claim is recognized
-// before generic pending handling, the ledger clears only on proven health or
-// a verified ordinary apply, and at the cap or on a malformed ledger the pass
-// makes no mutation and reports the state, the reason, and the recovery. See
+// before generic pending handling, and a generic pending claim with current
+// inputs is charged to the same budget when judged runtime drift is the sole
+// concrete reason for a redeploy, while a necessary ordinary apply and a
+// pending confirmation without judged drift stay unbound. The ledger clears
+// only on proven health or a verified ordinary apply, and at the cap or on a
+// malformed ledger the pass makes no mutation and reports the state, the
+// reason, and the recovery. See
 // docs/architecture.md for the full semantics.
 // Every file not declared as managed, including externally managed secret
 // files, is left untouched. Ownership is a bounded check of the top-level
