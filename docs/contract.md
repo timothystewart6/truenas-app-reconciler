@@ -187,6 +187,26 @@ listing needs CATALOG_READ.
   `down --remove-orphans`, recreates a removed replica and removes an orphan
   container carrying the project label; and a completed one-shot container
   reports `Exited (0)`.
+- Source-verified: the native API cannot distinguish an operator's clean stop
+  of a long-running service from a completed one-shot service. The middleware
+  maps every exited container to the five-value `ContainerState` from the
+  Docker status and exit code only, and `container_details` exposes just
+  {service_name, image, state, id} plus ports and mounts: no exit code, no
+  stop reason, no intent. An exited-0 container is therefore normal for a
+  one-shot service and indistinguishable from a cleanly stopped one, and the
+  reconciler counts an exited container as present and never flags it, which
+  is the deliberate no-churn boundary. Only extra intent beyond the current
+  contract, such as reading the desired document's restart policy, could
+  disambiguate, and that is not implemented.
+- Source-verified distribution detail: the middleware invokes the
+  `docker compose` plugin (`plugins/apps/compose_utils.py` runs `docker
+  --config /etc/docker compose ...`) and the TrueNAS SCALE 25.10 package
+  depends on `docker-compose-plugin` from Docker's official apt repository
+  without a version pin (`debian/debian/control` in truenas/middleware).
+  `deploy.replicas` is Compose Specification behavior implemented across the
+  compose v2 line, and the local v5.8.1 probe confirms current semantics, but
+  the exact plugin version installed on a target is not determinable from
+  public sources, so open item 5 must confirm it live before production.
 
 ### External compose includes (live-verified)
 
