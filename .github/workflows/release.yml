@@ -4,8 +4,9 @@ name: Release
 # v[major].[minor].[patch]. The tag build publishes one multi-platform
 # manifest per release to GitHub Container Registry and then smoke-tests
 # the published artifact from a clean runner. Published tags are exact
-# semantic versions that are never re-published by convention; there is no
-# floating latest tag.
+# semantic versions that are never re-published by convention. A `latest`
+# alias exists, frozen at v0.1.0 and never updated by future releases;
+# version tags and digests are the deployment-safe references.
 on:
   push:
     tags:
@@ -59,6 +60,12 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
+          # The default flavor (latest=auto) adds a floating `latest` alias to
+          # every semver release. It is disabled here: the alias already pushed
+          # at v0.1.0 cannot be deleted without deleting the package version,
+          # so it stays frozen at v0.1.0 and future releases do not move it.
+          flavor: |
+            latest=false
           # Only exact semantic versions are published, so deployments can
           # pin a tag or a digest; a tag is never re-published by convention.
           tags: |

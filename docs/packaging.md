@@ -10,10 +10,12 @@ shell, no package manager, and no entrypoint beyond the binary itself.
 Release builds are published to GitHub Container Registry as
 `ghcr.io/timothystewart6/truenas-app-reconciler`, a public multi-platform
 image for `linux/amd64` and `linux/arm64`. Every release is one multi-platform
-manifest tagged with two semantic versions (`X.Y.Z` and `vX.Y.Z`); there is
-no floating `latest` tag. Release convention is that a version tag is never
-re-published after the fact, but that is a convention rather than an enforced
-protection: the digest is the durable identity of what was built.
+manifest tagged with two semantic versions (`X.Y.Z` and `vX.Y.Z`). A
+`latest` alias exists, frozen at `v0.1.0` and never updated by future
+releases; do not use it as a deployment reference. Release convention is
+that a version tag is never re-published after the fact, but that is a
+convention rather than an enforced protection: the digest is the durable
+identity of what was built.
 
 A release is cut by pushing a semantic version tag that matches
 `v[major].[minor].[patch]` (for example `v0.1.0`). The Release workflow
