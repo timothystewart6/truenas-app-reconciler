@@ -92,6 +92,9 @@ jobs:
       contents: read
       packages: read
     steps:
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
@@ -169,9 +172,9 @@ jobs:
           # Offline smoke test 2: with a lock directory configured the
           # invocation takes the runner-local flock(2) locks before any
           # TrueNAS call. The URL is unreachable on the runner, so a lock
-          # failure would exit 2 with a lock error, while a successful lock
+          # failure exits 2 before reconciling, while a successful lock
           # acquisition proceeds and exits 1 on the failed reconcile. Exit 1
-          # without a lock error proves the non-root user can write /run/locks.
+          # rather than 2 proves the non-root user can write /run/locks.
           status=0
           docker run --rm \
             -e TRUENAS_URL=https://127.0.0.1:9 \
@@ -192,7 +195,39 @@ jobs:
             echo "unexpected exit status $status" >&2
             exit 1
           fi
-          if grep -q 'lock file' lock-run.log; then
-            echo 'lock acquisition reported an error' >&2
-            exit 1
-          fi
+
+      - name: Validate the linux/arm64 variant and run the offline smoke test
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          image="${IMAGE}:${TAG}"
+
+          # Materialize the arm64 variant explicitly and confirm its binary is
+          # a static ARM aarch64 executable, mirroring the amd64 static check.
+          docker pull --platform linux/arm64 "$image"
+          container_id=$(docker create --platform linux/arm64 "$image")
+          docker export "$container_id" -o arm-image.tar
+          docker rm "$container_id"
+          tar -tf arm-image.tar | grep -qx 'truenas-app-reconciler'
+          tar -xOf arm-image.tar truenas-app-reconciler > reconciler-arm64
+          file reconciler-arm64 | grep -q 'ARM aarch64'
+          file reconciler-arm64 | grep -q 'statically linked'
+
+          # Offline smoke test on arm64: the same maintenance-pause invocation
+          # runs under QEMU emulation and exits 0 with the paused line.
+          workdir=$(mktemp -d)
+          printf 'services:\n  web:\n    image: nginx:stable\n' > "$workdir/desired-compose.yml"
+          paused_output=$(docker run --rm --platform linux/arm64 \
+            -e TRUENAS_URL=https://truenas.invalid \
+            -e TRUENAS_USERNAME=smoke \
+            -e TRUENAS_API_KEY=smoke-placeholder \
+            -v "$workdir/desired-compose.yml:/srv/desired-compose.yml:ro" \
+            "$image" \
+            -maintenance-pause \
+            -app smoke \
+            -path /mnt/tank/apps/smoke/docker-compose.yml \
+            -compose /srv/desired-compose.yml)
+          echo "$paused_output"
+          echo "$paused_output" | grep -q 'paused'

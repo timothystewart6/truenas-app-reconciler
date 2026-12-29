@@ -10,12 +10,14 @@ shell, no package manager, and no entrypoint beyond the binary itself.
 Release builds are published to GitHub Container Registry as
 `ghcr.io/timothystewart6/truenas-app-reconciler`, a public multi-platform
 image for `linux/amd64` and `linux/arm64`. Every release is one multi-platform
-manifest with two immutable semantic version tags (`X.Y.Z` and `vX.Y.Z`);
-there is no floating `latest` tag.
+manifest tagged with two semantic versions (`X.Y.Z` and `vX.Y.Z`); there is
+no floating `latest` tag. Release convention is that a version tag is never
+re-published after the fact, but that is a convention rather than an enforced
+protection: the digest is the durable identity of what was built.
 
 A release is cut by pushing a semantic version tag that matches
 `v[major].[minor].[patch]` (for example `v0.1.0`). The Release workflow
-builds both platforms, pushes the immutable tags, and then pulls the published
+builds both platforms, pushes the version tags, and then pulls the published
 artifact on a clean runner and runs the offline smoke test: manifest
 platforms, non-root runtime user, static binary, CA certificates, and the
 writable non-root lock directory. The workflow log records the exact revision,
@@ -27,7 +29,8 @@ Pull a pinned release:
 docker pull ghcr.io/timothystewart6/truenas-app-reconciler:v0.1.0
 ```
 
-Reference the exact tag, or the stronger digest, in your deployment:
+Pin deployments by the release digest for the strongest guarantee, because
+the digest identifies the exact multi-platform manifest that was built:
 
 ```sh
 docker pull ghcr.io/timothystewart6/truenas-app-reconciler@sha256:<digest>

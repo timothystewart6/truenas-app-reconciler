@@ -77,8 +77,9 @@ Registry as `ghcr.io/timothystewart6/truenas-app-reconciler` for
 `linux/amd64` and `linux/arm64` (see [packaging](packaging.md) for the release
 trigger, platforms, and version pinning). A fresh Doco CD runner following
 this mapping pulls the published image from the registry, so no local build or
-preload step is needed. Pin `<version>` to an immutable release tag, or to the
-release digest, so the deployed revision never changes under you.
+preload step is needed. Pin `<version>` to a release tag; by convention a
+published tag is never re-published, and the release digest is the durable
+identity when you need it.
 
 ```yaml
 x-reconcile: &reconcile
@@ -86,7 +87,8 @@ x-reconcile: &reconcile
   # The image is published to public GHCR, so the runner pulls it from the
   # registry. if_not_present additionally lets a runner with a preloaded copy
   # skip the pull and falls back to a registry pull only when it is absent.
-  # Published version tags are immutable, so pinning is safe either way.
+  # Version tags are never re-published by convention, so pinning is safe
+  # either way.
   pull_policy: if_not_present
   # Environment is the only credential channel; the secret value itself comes
   # from external_secrets above and never appears in Git.
