@@ -153,6 +153,40 @@ listing needs CATALOG_READ.
   returns {description, status}. Per-container health is not exposed via the
   API. Runtime drift detection must account for this limitation. The reconciler
   does not use SSH.
+- Source-verified against TS-25.10.10 `plugins/apps/ix_apps/query.py`: the app
+  state is derived from the live containers per app query, not stored. Any
+  crashed container makes the app CRASHED; any created or starting container
+  makes it DEPLOYING; at least one running container with nothing worse makes
+  it RUNNING; anything else, including an app whose containers were all
+  removed, reports STOPPED. A container that exited nonzero maps to crashed;
+  one that exited 0 (a completed one-shot service) maps to exited; a running
+  container with a health check that is not healthy maps to starting, so an
+  app with an unhealthy container reports DEPLOYING until it settles.
+- Source-verified: `active_workloads` is reset to empty default values for a
+  STOPPED app, so `container_details` is populated only for non-stopped apps.
+  `app.container_ids` is derived from the same `active_workloads`, so it
+  reports nothing for a stopped app.
+- Source-verified removal semantics: removing every container of an app leaves
+  the registration, and the app reports STOPPED with zero containers, which is
+  indistinguishable from an operator stop. Removing the registration (the app
+  config directory) makes the app disappear from the query entirely. Partial
+  container removal, with at least one container left, leaves the app RUNNING
+  with only the surviving containers in `container_details`, so the missing
+  containers are only detectable against the declared services.
+- Source-verified: `service_name` is the Compose service label
+  (`com.docker.compose.service`), so scaled replicas share one service name.
+  Compose creates one container per `deploy.replicas`; a service-level
+  `replicas` key is not a valid Compose field.
+- Probed locally with Docker Compose v5.8.1 (not the compose version bundled
+  with TrueNAS SCALE 25.10, so treat as supporting evidence only):
+  `deploy.replicas: 2` creates indexed containers sharing the service label;
+  profiled services start only when the profile is enabled, which Compose
+  reads from `COMPOSE_PROFILES` in the environment or the project-directory
+  `.env` (the middleware sets neither); `docker compose up -d
+  --force-recreate --remove-orphans`, the sequence `app.redeploy` runs after
+  `down --remove-orphans`, recreates a removed replica and removes an orphan
+  container carrying the project label; and a completed one-shot container
+  reports `Exited (0)`.
 
 ### External compose includes (live-verified)
 
@@ -292,6 +326,12 @@ shutdown ordering does not need to cancel waits.
   missing-file mapping, the pinned `/api/v25.10.5` route, in-flight
   connection failure wrapping, error mapping, concurrent call correlation,
   and close semantics.
+- The app and container state derivation above is source-verified against the
+  pinned TS-25.10.10 middleware (`plugins/apps/ix_apps/query.py`,
+  `resources.py`, `compose_utils.py`) and probed locally with Docker Compose
+  v5.8.1 on synthetic throwaway containers. Live qualification of the runtime
+  drift repair (removed replica, crashed container, removed registration) on
+  an authorized disposable app is pending.
 - Exercised live against a TrueNAS SCALE 25.10.10 system
   (OS build TrueNAS-25.10.10, API current advertising v25.10.5) over strict
   TLS with an API-key identity, read-only or on an authorized disposable app:
@@ -313,3 +353,7 @@ shutdown ordering does not need to cancel waits.
 4. Negative least-privilege tests, including whether a scoped account can
    write files through any supported non-FULL_ADMIN path (source review says
    no).
+5. Live qualification of runtime drift repair: partial container removal,
+   crashed container recovery, removed registration, one-shot and replica
+   behavior under the TrueNAS-bundled compose version, and confirmation that
+   unmanaged apps and data remain untouched.

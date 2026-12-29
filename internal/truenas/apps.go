@@ -18,6 +18,19 @@ const (
 	AppStateStopping  AppEntryState = "STOPPING"
 )
 
+// Container states reported for each entry of an app's active workloads and
+// app.container_ids, derived by the middleware from the Docker container
+// state: a running container with a failing health check reports starting, a
+// container that exited nonzero reports crashed, and a container that exited
+// zero (a completed one-shot service) reports exited. See docs/contract.md.
+const (
+	ContainerStateCrashed  = "crashed"
+	ContainerStateCreated  = "created"
+	ContainerStateExited   = "exited"
+	ContainerStateRunning  = "running"
+	ContainerStateStarting = "starting"
+)
+
 // ContainerInfo is per-container state exposed by the app entry's
 // active_workloads[].container_details. Only native TrueNAS fields are
 // exposed; per-container health is not part of the 25.10 API.

@@ -11,6 +11,7 @@ import (
 	"io"
 	"path"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,6 +48,10 @@ const (
 	CreateAppAction ActionKind = "create-app"
 	// RedeployAction re-read the include and redeployed an owned app.
 	RedeployAction ActionKind = "redeploy"
+	// RepairRuntimeAction redeploys an owned app to repair runtime drift:
+	// a declared service is missing or short of its declared container count,
+	// or a container crashed, while the app was otherwise converged.
+	RepairRuntimeAction ActionKind = "repair-runtime"
 )
 
 // Action records one mutation performed during a reconcile.
@@ -282,10 +287,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 
 	// 4. Existing app: resolve any transitional state left by an earlier
 	// interrupted run before deciding, so a pending deploy is not stacked on.
-	settled, err := r.settle(ctx, target.AppName)
+	settledApp, err := r.settle(ctx, target.AppName)
 	if err != nil {
 		return Result{}, err
 	}
+	settled := settledApp.State
 	res.FinalState = settled
 
 	// 5. Ownership: only reconcile an app that already references the declared
@@ -299,9 +305,26 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 		return Result{}, fmt.Errorf("reconcile: app %q exists but does not reference destination %q; refusing to take over an ambiguous app", target.AppName, target.Path)
 	}
 
+	// 5b. Runtime drift detection for an app that would otherwise be a no-op.
+	// The declared services come from the desired Compose document, and the
+	// actual containers come from the settled app entry's active workloads,
+	// which the middleware derives from the live containers (see drift.go).
+	// The check is deliberately narrow: it runs only for a RUNNING or CRASHED
+	// app on an otherwise converged path, only when the document parses inside
+	// the verified subset, and only when the app reports containers. A STOPPED
+	// app is never judged, because removing every container of an app is
+	// indistinguishable from an operator stop at the API level and the
+	// reconciler never starts a stopped app. An indeterminate document or an
+	// app reporting no containers skips the check rather than guessing.
+	expected, runtimeFindings, err := r.runtimeDrift(desired, settledApp)
+	if err != nil {
+		return Result{}, err
+	}
+	runtimeRepair := len(runtimeFindings) > 0
+
 	// 6. A verified-applied revision and external revision with converged files
-	// is a true no-op: no mutation and no state write.
-	if applied && !needWrite {
+	// and no runtime drift is a true no-op: no mutation and no state write.
+	if applied && !needWrite && !runtimeRepair {
 		res.Converged = true
 		return res, nil
 	}
@@ -342,18 +365,34 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	// received. The pending claim from step 7 stays staged, so a later pass
 	// completes the redeploy and records the apply once the app is running.
 	// Steady-state converged targets remain no-ops.
-	needRedeploy := needWrite || externalChanged || uncertain || stale
+	needRedeploy := needWrite || externalChanged || uncertain || stale || runtimeRepair
 	if needRedeploy && settled == truenas.AppStateStopped {
 		return res, fmt.Errorf("reconcile: app %q is operator-stopped; the pending apply is deferred until the app is started and a later pass redeploys it", target.AppName)
 	}
 	if needRedeploy {
-		if err := r.redeployAndVerify(ctx, target); err != nil {
+		finalApp, err := r.redeployAndVerify(ctx, target)
+		if err != nil {
 			return Result{}, err
 		}
-		res.Actions = append(res.Actions, Action{Kind: RedeployAction, App: target.AppName, Path: target.Path})
-		if state, err := r.client.FindAppByName(ctx, target.AppName); err == nil {
-			res.FinalState = state.State
+		if runtimeRepair {
+			// The redeploy was triggered by runtime drift, so recovery is only
+			// claimed once the live containers actually match the declared
+			// services. A redeploy that settles but leaves the drift in place
+			// is a failed repair: the pending claim stays staged and a later
+			// pass retries it, and the findings are reported verbatim.
+			if findings := runtimeDriftFindings(expected, finalApp.Workloads.ContainerDetails); len(findings) > 0 {
+				return res, fmt.Errorf("reconcile: app %q still shows runtime drift after redeploy: %s", target.AppName, strings.Join(findings, "; "))
+			}
 		}
+		// The repair kind names a redeploy whose only trigger was runtime
+		// drift; an apply that also restores files, applies an external
+		// revision, or retries a pending claim stays a plain redeploy.
+		kind := RedeployAction
+		if runtimeRepair && !needWrite && !externalChanged && !uncertain && !stale {
+			kind = RepairRuntimeAction
+		}
+		res.Actions = append(res.Actions, Action{Kind: kind, App: target.AppName, Path: target.Path})
+		res.FinalState = finalApp.State
 	}
 
 	// 10. Record the revision and external revision as applied only after every
@@ -529,10 +568,11 @@ func (r *Reconciler) createAndVerify(ctx context.Context, target Target) (truena
 		return "", fmt.Errorf("reconcile: app %q was created but does not reference destination %q", target.AppName, target.Path)
 	}
 	// Wait for the deploy to leave a transitional state.
-	state, err := r.settle(ctx, target.AppName)
+	app, err := r.settle(ctx, target.AppName)
 	if err != nil {
 		return "", fmt.Errorf("reconcile: app %q did not settle after create: %w", target.AppName, err)
 	}
+	state := app.State
 	if state == truenas.AppStateCrashed {
 		return "", fmt.Errorf("reconcile: app %q settled CRASHED after create; the apply was not recorded and a later pass retries it", target.AppName)
 	}
@@ -540,57 +580,83 @@ func (r *Reconciler) createAndVerify(ctx context.Context, target Target) (truena
 }
 
 // redeployAndVerify redeploys the app so it re-reads the restored include, and
-// confirms the app settled afterward. A redeploy that settles CRASHED is a
+// confirms the app settled afterward, returning the settled app entry so the
+// caller can verify runtime state. A redeploy that settles CRASHED is a
 // failed apply: it returns an actionable error so the caller does not record
-// the revision as applied and a later pass retries it. This validates the
-// change-triggered redeploy only; it is not periodic runtime health repair,
-// and an untouched app that happens to be CRASHED is left alone.
-func (r *Reconciler) redeployAndVerify(ctx context.Context, target Target) error {
+// the revision as applied and a later pass retries it.
+func (r *Reconciler) redeployAndVerify(ctx context.Context, target Target) (*truenas.App, error) {
 	job, err := r.client.RedeployApp(ctx, target.AppName)
 	if err != nil {
-		return fmt.Errorf("reconcile: redeploy app %q: %w", target.AppName, err)
+		return nil, fmt.Errorf("reconcile: redeploy app %q: %w", target.AppName, err)
 	}
 	if err := r.client.WaitJob(ctx, job); err != nil {
-		return fmt.Errorf("reconcile: redeploy app %q: %w", target.AppName, err)
+		return nil, fmt.Errorf("reconcile: redeploy app %q: %w", target.AppName, err)
 	}
-	state, err := r.settle(ctx, target.AppName)
+	app, err := r.settle(ctx, target.AppName)
 	if err != nil {
-		return fmt.Errorf("reconcile: app %q did not settle after redeploy: %w", target.AppName, err)
+		return nil, fmt.Errorf("reconcile: app %q did not settle after redeploy: %w", target.AppName, err)
 	}
-	if state == truenas.AppStateCrashed {
-		return fmt.Errorf("reconcile: app %q settled CRASHED after redeploy; the apply was not recorded and a later pass retries it", target.AppName)
+	if app.State == truenas.AppStateCrashed {
+		return nil, fmt.Errorf("reconcile: app %q settled CRASHED after redeploy; the apply was not recorded and a later pass retries it", target.AppName)
 	}
-	return nil
+	return app, nil
 }
 
 // settle waits for an app to reach a settled state (RUNNING, STOPPED, or
-// CRASHED), bounded by the settle timeout. It returns the settled state or an
-// error if the app remains transitional, which the reconciler treats as an
-// uncertain apply it will not mutate on top of.
-func (r *Reconciler) settle(ctx context.Context, appName string) (truenas.AppEntryState, error) {
+// CRASHED), bounded by the settle timeout. It returns the settled app entry,
+// whose active workloads carry the live container state, or an error if the
+// app remains transitional, which the reconciler treats as an uncertain apply
+// it will not mutate on top of.
+func (r *Reconciler) settle(ctx context.Context, appName string) (*truenas.App, error) {
 	deadline := time.Now().Add(r.opts.SettleTimeout)
 	for {
 		app, err := r.client.FindAppByName(ctx, appName)
 		if err != nil {
-			return "", fmt.Errorf("reconcile: settle app %q: %w", appName, err)
+			return nil, fmt.Errorf("reconcile: settle app %q: %w", appName, err)
 		}
 		switch app.State {
 		case truenas.AppStateRunning, truenas.AppStateStopped, truenas.AppStateCrashed:
-			return app.State, nil
+			return app, nil
 		case truenas.AppStateDeploying, truenas.AppStateStopping:
 			// Transitional; keep waiting.
 		default:
-			return app.State, nil
+			return app, nil
 		}
 		if time.Now().After(deadline) {
-			return "", fmt.Errorf("reconcile: app %q remained in state %q past the settle timeout", appName, app.State)
+			return nil, fmt.Errorf("reconcile: app %q remained in state %q past the settle timeout", appName, app.State)
 		}
 		select {
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		case <-time.After(r.opts.PollInterval):
 		}
 	}
+}
+
+// runtimeDrift compares the settled app's live containers with the services
+// the desired Compose document declares. It returns the expected services and
+// any findings; both are empty when the check does not apply, which is the
+// case for an app that is not RUNNING or CRASHED, a document outside the
+// verified subset, or an app that reports no containers. A RUNNING app always
+// reports at least one container under the verified middleware semantics, so
+// an empty container set means the reply shape is not one the detector
+// understands and it refuses to judge rather than declare everything missing.
+func (r *Reconciler) runtimeDrift(desired []byte, app *truenas.App) ([]expectedService, []string, error) {
+	if app.State != truenas.AppStateRunning && app.State != truenas.AppStateCrashed {
+		return nil, nil, nil
+	}
+	if len(app.Workloads.ContainerDetails) == 0 {
+		return nil, nil, nil
+	}
+	expected, err := parseExpectedServices(desired)
+	if err != nil {
+		// Indeterminate: the document uses constructs outside the verified
+		// subset, so the expected service set cannot be established. Skipping
+		// the check defers repair; it never mutates or reports convergence of
+		// a state that was never judged.
+		return nil, nil, nil
+	}
+	return expected, runtimeDriftFindings(expected, app.Workloads.ContainerDetails), nil
 }
 
 // owned reports whether the app's stored configuration already references the

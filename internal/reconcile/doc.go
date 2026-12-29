@@ -22,8 +22,18 @@
 // the deferral instead of convergence, so a later pass completes the redeploy
 // once the app is running. A create or redeploy that settles CRASHED is a
 // failed apply reported as an actionable error and retried by a later pass,
-// not a convergence. Both cover only this reconciler's own triggered work,
-// not periodic runtime health repair.
+// not a convergence.
+//
+// Periodic runtime health repair is also implemented: for an owned app on an
+// otherwise converged path, the pass compares the services the desired Compose
+// document declares (names and deploy.replicas counts, through a bounded
+// fail-safe YAML subset) with the app's live containers and redeploys when a
+// declared service is missing, short, or over its count, or a container
+// crashed, verifying recovery by re-reading the containers after the job.
+// An exited one-shot service is a normal state, undeclared containers are
+// ignored, an indeterminate document or a stopped app is never judged, and a
+// failed repair is reported with its findings and the pending claim kept for
+// retry. See docs/architecture.md for the full semantics.
 // Every file not declared as managed, including externally managed secret
 // files, is left untouched. Ownership is a bounded check of the top-level
 // include of the stored Compose document that app.config returns verbatim, so

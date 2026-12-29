@@ -32,14 +32,20 @@ type fakeMiddleware struct {
 	calls []string
 
 	nextJob        int
-	redeployJobErr string          // when set, app.redeploy jobs fail with this message
-	rpcErrTemplate string          // when set, app.query fails with this RPC error message
-	downloadResult json.RawMessage // when set, core.download returns this raw result
+	redeployJobErr string // when set, app.redeploy jobs fail with this message
+	// redeployContainers, when non-nil, replaces an app's containers on a
+	// successful app.redeploy, modeling compose up recreating them.
+	redeployContainers []any
+	rpcErrTemplate     string          // when set, app.query fails with this RPC error message
+	downloadResult     json.RawMessage // when set, core.download returns this raw result
 }
 
 type fakeApp struct {
 	state  string
 	config map[string]any
+	// containers models the live containers reported through
+	// active_workloads; nil reports an empty container list.
+	containers []any
 }
 
 type fakeJob struct {
@@ -111,6 +117,16 @@ func (f *fakeMiddleware) setRedeployErr(msg string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.redeployJobErr = msg
+}
+
+// setContainers installs the live containers reported for an app.
+func (f *fakeMiddleware) setContainers(name string, containers []any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if app, ok := f.apps[name]; ok {
+		app.containers = containers
+		f.apps[name] = app
+	}
 }
 
 // setRPCErr injects an app.query RPC error message.
@@ -221,10 +237,17 @@ func (f *fakeMiddleware) dispatch(req *rpcRequest) *rpcResponse {
 		if !found {
 			return ok([]any{})
 		}
+		details := app.containers
+		if details == nil {
+			details = []any{}
+		}
 		return ok([]any{map[string]any{
-			"name":             name,
-			"state":            app.state,
-			"active_workloads": map[string]any{"containers": 1, "container_details": []any{}},
+			"name":  name,
+			"state": app.state,
+			"active_workloads": map[string]any{
+				"containers":        len(details),
+				"container_details": details,
+			},
 		}})
 	case "app.config":
 		var params []string
@@ -257,6 +280,14 @@ func (f *fakeMiddleware) dispatch(req *rpcRequest) *rpcResponse {
 		f.mu.Unlock()
 		if jobErr != "" {
 			return ok(f.addJob("FAILED", jobErr))
+		}
+		if f.redeployContainers != nil {
+			f.mu.Lock()
+			for name, app := range f.apps {
+				app.containers = f.redeployContainers
+				f.apps[name] = app
+			}
+			f.mu.Unlock()
 		}
 		return ok(f.addJob("SUCCESS", ""))
 	case "core.get_jobs":

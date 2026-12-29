@@ -465,3 +465,60 @@ func TestRunDownloadTokenStaysOutOfStderr(t *testing.T) {
 		t.Errorf("stderr = %q, the download token was echoed", out)
 	}
 }
+
+const replicaCompose = "services:\n  web:\n    image: nginx:alpine\n    deploy:\n      replicas: 2\n"
+
+func runningContainer(id string) map[string]any {
+	return map[string]any{
+		"id":           id,
+		"service_name": "web",
+		"image":        "nginx:alpine",
+		"state":        "running",
+	}
+}
+
+func TestRunRuntimeConvergedContainersNoOp(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	f.setFile(testDest, []byte(replicaCompose))
+	f.setContainers(testApp, []any{runningContainer("cid-0"), runningContainer("cid-1")})
+	composePath := writeCompose(t, replicaCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "no changes") {
+		t.Errorf("stdout = %q, want a converged no-change outcome", stdout.String())
+	}
+	if len(f.callsFor("app.redeploy")) != 0 {
+		t.Errorf("unexpected redeploy for converged containers: %v", f.callLog())
+	}
+}
+
+func TestRunRuntimeDriftRepair(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	f.setFile(testDest, []byte(replicaCompose))
+	// One of the two declared replicas is missing: partial multi-container
+	// drift on an otherwise converged target.
+	f.setContainers(testApp, []any{runningContainer("cid-0")})
+	f.redeployContainers = []any{runningContainer("cid-0"), runningContainer("cid-1")}
+	composePath := writeCompose(t, replicaCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "repair-runtime") {
+		t.Errorf("stdout = %q, want the repair-runtime action", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "converged") {
+		t.Errorf("stdout = %q, want a converged outcome", stdout.String())
+	}
+	if len(f.callsFor("app.redeploy")) != 1 {
+		t.Errorf("redeploy calls = %d, want 1", len(f.callsFor("app.redeploy")))
+	}
+}
