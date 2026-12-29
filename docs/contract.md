@@ -178,7 +178,8 @@ listing needs CATALOG_READ.
   Compose creates one container per `deploy.replicas`; a service-level
   `replicas` key is not a valid Compose field.
 - Probed locally with Docker Compose v5.8.1 (not the compose version bundled
-  with TrueNAS SCALE 25.10, so treat as supporting evidence only):
+  with TrueNAS SCALE 25.10; the live qualification below confirms the same
+  semantics on the bundled plugin):
   `deploy.replicas: 2` creates indexed containers sharing the service label;
   profiled services start only when the profile is enabled, which Compose
   reads from `COMPOSE_PROFILES` in the environment or the project-directory
@@ -206,7 +207,9 @@ listing needs CATALOG_READ.
   `deploy.replicas` is Compose Specification behavior implemented across the
   compose v2 line, and the local v5.8.1 probe confirms current semantics, but
   the exact plugin version installed on a target is not determinable from
-  public sources, so open item 5 must confirm it live before production.
+  public sources, so the live qualification settled it: the SCALE 25.10.10
+  target bundles docker compose plugin v2.38.1, and `deploy.replicas` and
+  completed one-shot behavior were confirmed on that bundled version.
 
 ### External compose includes (live-verified)
 
@@ -350,8 +353,16 @@ shutdown ordering does not need to cancel waits.
   pinned TS-25.10.10 middleware (`plugins/apps/ix_apps/query.py`,
   `resources.py`, `compose_utils.py`) and probed locally with Docker Compose
   v5.8.1 on synthetic throwaway containers. Live qualification of the runtime
-  drift repair (removed replica, crashed container, removed registration) on
-  an authorized disposable app is pending.
+  drift repair is complete on an authorized disposable app under operator
+  authorization: a crashed container was repaired by the drift-repair
+  redeploy, a deleted registration was positively confirmed absent before the
+  create path recreated the app with its synthetic data preserved
+  byte-for-byte, the bundled compose v2.38.1 honored `deploy.replicas` and a
+  completed one-shot service, an unmanaged control app and its data were
+  untouched, and every disposable resource was verified removed. Literal
+  partial replica removal could not be exercised live because the supported
+  remote API has no selective-removal operation, so that case is covered by
+  the fixture tests and the local Compose probe.
 - Exercised live against a TrueNAS SCALE 25.10.10 system
   (OS build TrueNAS-25.10.10, API current advertising v25.10.5) over strict
   TLS with an API-key identity, read-only or on an authorized disposable app:
@@ -373,7 +384,3 @@ shutdown ordering does not need to cancel waits.
 4. Negative least-privilege tests, including whether a scoped account can
    write files through any supported non-FULL_ADMIN path (source review says
    no).
-5. Live qualification of runtime drift repair: partial container removal,
-   crashed container recovery, removed registration, one-shot and replica
-   behavior under the TrueNAS-bundled compose version, and confirmation that
-   unmanaged apps and data remain untouched.
