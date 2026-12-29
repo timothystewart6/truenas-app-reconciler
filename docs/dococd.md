@@ -75,6 +75,12 @@ external_secrets:
 ```yaml
 x-reconcile: &reconcile
   image: truenas-app-reconciler:<version>
+  # Never pull from a registry implicitly. Doco CD always pulls when no
+  # pull_policy is set, which fails for a locally preloaded image; with
+  # if_not_present the runner uses the preloaded image and falls back to a
+  # registry pull only when it is absent. Version tags are immutable, so this
+  # is safe.
+  pull_policy: if_not_present
   # Environment is the only credential channel; the secret value itself comes
   # from external_secrets above and never appears in Git.
   environment:
