@@ -32,7 +32,7 @@ accepted as flags.
 | `-app`, `-path`, `-compose`, `-managed-file`, `-allowed-root`, `-lock-dir`, `-external-revision-marker`, `-settle-timeout`, `-maintenance-pause` | Container `command` (or the image `ENTRYPOINT` arguments) in your deployment definition. |
 | `TRUENAS_URL`, `TRUENAS_USERNAME`, `TRUENAS_API_KEY`, optional transfer identity, optional pinned API version | Container environment, injected by the scheduler from your secret provider. |
 | Desired Compose file and managed file sources | Read-only bind mount or copied files at the paths you pass to `-compose` and `-managed-file`. |
-| Cross-process lock directory (`-lock-dir`) | A writeable directory shared by every invocation of one runner, for example a named volume or host directory mounted into each invocation. `flock(2)` is host-local. |
+| Cross-process lock directory (`-lock-dir`) | A writeable directory shared by every invocation of one runner, for example a named volume or host directory mounted into each invocation. `flock(2)` is host-local. The image ships `/run/locks` owned by the non-root user, so a fresh named volume mounted there works without extra setup; for a host directory mount, make it writeable by that user. |
 | External revision marker (`-external-revision-marker`) | A read-only mount of the directory where your delivery process publishes the atomic marker. The helper only reads it. |
 
 Exit codes are unchanged: 0 converged (or a reported maintenance pause),
