@@ -153,6 +153,63 @@ listing needs CATALOG_READ.
   returns {description, status}. Per-container health is not exposed via the
   API. Runtime drift detection must account for this limitation. The reconciler
   does not use SSH.
+- Source-verified against TS-25.10.10 `plugins/apps/ix_apps/query.py`: the app
+  state is derived from the live containers per app query, not stored. Any
+  crashed container makes the app CRASHED; any created or starting container
+  makes it DEPLOYING; at least one running container with nothing worse makes
+  it RUNNING; anything else, including an app whose containers were all
+  removed, reports STOPPED. A container that exited nonzero maps to crashed;
+  one that exited 0 (a completed one-shot service) maps to exited; a running
+  container with a health check that is not healthy maps to starting, so an
+  app with an unhealthy container reports DEPLOYING until it settles.
+- Source-verified: `active_workloads` is reset to empty default values for a
+  STOPPED app, so `container_details` is populated only for non-stopped apps.
+  `app.container_ids` is derived from the same `active_workloads`, so it
+  reports nothing for a stopped app.
+- Source-verified removal semantics: removing every container of an app leaves
+  the registration, and the app reports STOPPED with zero containers, which is
+  indistinguishable from an operator stop. Removing the registration (the app
+  config directory) makes the app disappear from the query entirely. Partial
+  container removal, with at least one container left, leaves the app RUNNING
+  with only the surviving containers in `container_details`, so the missing
+  containers are only detectable against the declared services.
+- Source-verified: `service_name` is the Compose service label
+  (`com.docker.compose.service`), so scaled replicas share one service name.
+  Compose creates one container per `deploy.replicas`; a service-level
+  `replicas` key is not a valid Compose field.
+- Probed locally with Docker Compose v5.8.1 (not the compose version bundled
+  with TrueNAS SCALE 25.10; the live qualification below confirms the same
+  semantics on the bundled plugin):
+  `deploy.replicas: 2` creates indexed containers sharing the service label;
+  profiled services start only when the profile is enabled, which Compose
+  reads from `COMPOSE_PROFILES` in the environment or the project-directory
+  `.env` (the middleware sets neither); `docker compose up -d
+  --force-recreate --remove-orphans`, the sequence `app.redeploy` runs after
+  `down --remove-orphans`, recreates a removed replica and removes an orphan
+  container carrying the project label; and a completed one-shot container
+  reports `Exited (0)`.
+- Source-verified: the native API cannot distinguish an operator's clean stop
+  of a long-running service from a completed one-shot service. The middleware
+  maps every exited container to the five-value `ContainerState` from the
+  Docker status and exit code only, and `container_details` exposes just
+  {service_name, image, state, id} plus ports and mounts: no exit code, no
+  stop reason, no intent. An exited-0 container is therefore normal for a
+  one-shot service and indistinguishable from a cleanly stopped one, and the
+  reconciler counts an exited container as present and never flags it, which
+  is the deliberate no-churn boundary. Only extra intent beyond the current
+  contract, such as reading the desired document's restart policy, could
+  disambiguate, and that is not implemented.
+- Source-verified distribution detail: the middleware invokes the
+  `docker compose` plugin (`plugins/apps/compose_utils.py` runs `docker
+  --config /etc/docker compose ...`) and the TrueNAS SCALE 25.10 package
+  depends on `docker-compose-plugin` from Docker's official apt repository
+  without a version pin (`debian/debian/control` in truenas/middleware).
+  `deploy.replicas` is Compose Specification behavior implemented across the
+  compose v2 line, and the local v5.8.1 probe confirms current semantics, but
+  the exact plugin version installed on a target is not determinable from
+  public sources, so the live qualification settled it: the SCALE 25.10.10
+  target bundles docker compose plugin v2.38.1, and `deploy.replicas` and
+  completed one-shot behavior were confirmed on that bundled version.
 
 ### External compose includes (live-verified)
 
@@ -292,6 +349,20 @@ shutdown ordering does not need to cancel waits.
   missing-file mapping, the pinned `/api/v25.10.5` route, in-flight
   connection failure wrapping, error mapping, concurrent call correlation,
   and close semantics.
+- The app and container state derivation above is source-verified against the
+  pinned TS-25.10.10 middleware (`plugins/apps/ix_apps/query.py`,
+  `resources.py`, `compose_utils.py`) and probed locally with Docker Compose
+  v5.8.1 on synthetic throwaway containers. Live qualification of the runtime
+  drift repair is complete on an authorized disposable app under operator
+  authorization: a crashed container was repaired by the drift-repair
+  redeploy, a deleted registration was positively confirmed absent before the
+  create path recreated the app with its synthetic data preserved
+  byte-for-byte, the bundled compose v2.38.1 honored `deploy.replicas` and a
+  completed one-shot service, an unmanaged control app and its data were
+  untouched, and every disposable resource was verified removed. Literal
+  partial replica removal could not be exercised live because the supported
+  remote API has no selective-removal operation, so that case is covered by
+  the fixture tests and the local Compose probe.
 - Exercised live against a TrueNAS SCALE 25.10.10 system
   (OS build TrueNAS-25.10.10, API current advertising v25.10.5) over strict
   TLS with an API-key identity, read-only or on an authorized disposable app:

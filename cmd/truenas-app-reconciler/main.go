@@ -171,7 +171,10 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 	}
 
 	if len(res.Actions) == 0 {
-		fmt.Fprintf(stdout, "converged: app %q already matches the desired state, no changes\n", target.AppName)
+		fmt.Fprintf(stdout, "converged: app %q already matches the desired state (state %s), no changes\n", target.AppName, res.FinalState)
+		if res.RuntimeCheckSkipped != "" {
+			fmt.Fprintf(stdout, "note: runtime container verification was skipped: %s\n", res.RuntimeCheckSkipped)
+		}
 	} else {
 		for _, a := range res.Actions {
 			fmt.Fprintf(stdout, "applied: %s %s\n", a.Kind, actionDetail(a))

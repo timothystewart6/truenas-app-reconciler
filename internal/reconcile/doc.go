@@ -22,8 +22,29 @@
 // the deferral instead of convergence, so a later pass completes the redeploy
 // once the app is running. A create or redeploy that settles CRASHED is a
 // failed apply reported as an actionable error and retried by a later pass,
-// not a convergence. Both cover only this reconciler's own triggered work,
-// not periodic runtime health repair.
+// not a convergence.
+//
+// Periodic runtime health repair is also implemented: for an owned app on an
+// otherwise converged path, the pass compares the services the desired Compose
+// document declares (names and deploy.replicas counts, through a bounded
+// fail-safe YAML subset) with the app's live containers and redeploys when a
+// declared service is missing, short, or over its count, or a container
+// crashed, verifying recovery by re-reading the containers after the job.
+// An exited one-shot service is a normal state, undeclared containers are
+// ignored, and a stopped app is never judged. A skipped check is reported as
+// skipped, never as verified convergence: a CRASHED app no pass could judge
+// fails closed with an actionable diagnostic and no mutation, and a healthy
+// app whose detailed coverage was skipped discloses the skip. Runtime-only
+// repair dispatches are bounded per unchanged desired revision: the durable
+// ledger counts dispatches, a runtime-origin pending claim is recognized
+// before generic pending handling, and a generic pending claim with current
+// inputs is charged to the same budget when judged runtime drift is the sole
+// concrete reason for a redeploy, while a necessary ordinary apply and a
+// pending confirmation without judged drift stay unbound. The ledger clears
+// only on proven health or a verified ordinary apply, and at the cap or on a
+// malformed ledger the pass makes no mutation and reports the state, the
+// reason, and the recovery. See
+// docs/architecture.md for the full semantics.
 // Every file not declared as managed, including externally managed secret
 // files, is left untouched. Ownership is a bounded check of the top-level
 // include of the stored Compose document that app.config returns verbatim, so
@@ -51,8 +72,9 @@
 // as applied only after every job has completed and the result verified, so a
 // failed or interrupted redeploy is retried by a later pass even when the file
 // bytes already converged, while a fully applied target stays a no-op. The
-// record holds only a revision digest, the opaque external revision identifier
-// as supplied, and a pending flag, never file content or secrets. The
+// record holds a revision digest, the opaque external revision identifier as
+// supplied, a pending flag, and the bounded runtime-repair ledger, never file
+// content or secrets. The
 // ".reconciler-state" suffix is reserved and validated: a destination path may
 // never end in it, so one target's destination can never alias another target's
 // apply-state sidecar. See docs/architecture.md and docs/contract.md for the

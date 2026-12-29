@@ -48,6 +48,10 @@ type fakeClient struct {
 	createState   truenas.AppEntryState
 	redeployState truenas.AppEntryState
 
+	// redeployContainers, when non-nil, replaces an app's containers on a
+	// successful redeploy, modeling compose up recreating the containers.
+	redeployContainers []truenas.ContainerInfo
+
 	// flipAfter makes FindAppByName flip DEPLOYING to RUNNING after that many
 	// calls, to exercise the settle loop deterministically.
 	flipAfter int
@@ -66,6 +70,11 @@ type fakeClient struct {
 type fakeApp struct {
 	state  truenas.AppEntryState
 	config map[string]any
+	// containers models the live containers the middleware reports through
+	// active_workloads. The middleware derives them from the real Docker
+	// state and resets them to empty for a STOPPED app; the fake mirrors
+	// both behaviors so drift detection sees realistic replies.
+	containers []truenas.ContainerInfo
 }
 
 type fakeJob struct {
@@ -178,7 +187,14 @@ func (f *fakeClient) FindAppByName(ctx context.Context, name string) (*truenas.A
 			app.state = truenas.AppStateRunning
 		}
 	}
-	return &truenas.App{Name: name, State: app.state}, nil
+	out := &truenas.App{Name: name, State: app.state}
+	if app.state != truenas.AppStateStopped {
+		out.Workloads = truenas.AppWorkloads{
+			Containers:       len(app.containers),
+			ContainerDetails: app.containers,
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeClient) AppConfig(ctx context.Context, name string) (map[string]any, error) {
@@ -241,9 +257,22 @@ func (f *fakeClient) RedeployApp(ctx context.Context, name string) (truenas.JobH
 	f.mu.Lock()
 	if app, ok := f.apps[name]; ok {
 		app.state = f.redeployState
+		if f.redeployContainers != nil {
+			app.containers = f.redeployContainers
+		}
 	}
 	f.mu.Unlock()
 	return f.newJob(truenas.JobSuccess, ""), nil
+}
+
+// setContainers installs the live containers reported for an app, modeling
+// the middleware's active_workloads derivation from the real Docker state.
+func (f *fakeClient) setContainers(name string, containers []truenas.ContainerInfo) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if app, ok := f.apps[name]; ok {
+		app.containers = containers
+	}
 }
 
 func (f *fakeClient) WriteFile(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error) {

@@ -465,3 +465,121 @@ func TestRunDownloadTokenStaysOutOfStderr(t *testing.T) {
 		t.Errorf("stderr = %q, the download token was echoed", out)
 	}
 }
+
+const replicaCompose = "services:\n  web:\n    image: nginx:alpine\n    deploy:\n      replicas: 2\n"
+
+func runningContainer(id string) map[string]any {
+	return map[string]any{
+		"id":           id,
+		"service_name": "web",
+		"image":        "nginx:alpine",
+		"state":        "running",
+	}
+}
+
+func TestRunRuntimeConvergedContainersNoOp(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	f.setFile(testDest, []byte(replicaCompose))
+	f.setContainers(testApp, []any{runningContainer("cid-0"), runningContainer("cid-1")})
+	composePath := writeCompose(t, replicaCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "no changes") {
+		t.Errorf("stdout = %q, want a converged no-change outcome", stdout.String())
+	}
+	if len(f.callsFor("app.redeploy")) != 0 {
+		t.Errorf("unexpected redeploy for converged containers: %v", f.callLog())
+	}
+}
+
+func TestRunRuntimeDriftRepair(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	f.setFile(testDest, []byte(replicaCompose))
+	// One of the two declared replicas is missing: partial multi-container
+	// drift on an otherwise converged target.
+	f.setContainers(testApp, []any{runningContainer("cid-0")})
+	f.redeployContainers = []any{runningContainer("cid-0"), runningContainer("cid-1")}
+	composePath := writeCompose(t, replicaCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "repair-runtime") {
+		t.Errorf("stdout = %q, want the repair-runtime action", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "converged") {
+		t.Errorf("stdout = %q, want a converged outcome", stdout.String())
+	}
+	if len(f.callsFor("app.redeploy")) != 1 {
+		t.Errorf("redeploy calls = %d, want 1", len(f.callsFor("app.redeploy")))
+	}
+}
+
+func TestRunNoOpShowsFinalState(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	f.setContainers(testApp, []any{runningContainer("cid-0")})
+	composePath := writeCompose(t, testCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "state RUNNING") {
+		t.Errorf("stdout = %q, want the observed final state on the no-op path", stdout.String())
+	}
+}
+
+func TestRunNoOpDisclosesSkippedRuntimeCheck(t *testing.T) {
+	// A healthy app whose detailed runtime coverage was skipped (the app
+	// reports no containers, so the check refuses to judge) discloses the skip
+	// instead of implying a detailed verification.
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	composePath := writeCompose(t, testCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "runtime container verification was skipped") {
+		t.Errorf("stdout = %q, want the skip disclosed", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "converged") {
+		t.Errorf("stdout = %q, want a converged outcome", stdout.String())
+	}
+}
+
+func TestRunCrashedUnjudgedFailsClosed(t *testing.T) {
+	// A CRASHED app the runtime comparison cannot judge fails the run with an
+	// actionable diagnostic and no mutation, rather than reporting convergence.
+	f := newFakeMiddleware(t)
+	f.setApp(testApp, "CRASHED", map[string]any{
+		"include":  []any{testDest},
+		"services": map[string]any{},
+	})
+	f.setFile(testDest, []byte(testCompose))
+	composePath := writeCompose(t, testCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	if code != exitFailed {
+		t.Fatalf("exit code = %d, want %d; stdout: %s", code, exitFailed, stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "CRASHED") || !strings.Contains(stderr.String(), "refusing to claim convergence") {
+		t.Errorf("stderr = %q, want the fail-closed diagnostic", stderr.String())
+	}
+	if len(f.callsFor("app.redeploy")) != 0 || len(f.callsFor("app.create")) != 0 {
+		t.Errorf("unexpected mutation calls: %v", f.callLog())
+	}
+}
