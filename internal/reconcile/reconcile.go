@@ -75,6 +75,13 @@ type Result struct {
 	// FinalState is the app state observed after reconciliation. Empty when
 	// the app does not exist.
 	FinalState truenas.AppEntryState
+
+	// RuntimeCheckSkipped explains why the detailed runtime container
+	// verification was skipped on a pass that still claims file-level
+	// convergence. It is empty when the check ran or never applied, so a
+	// converged outcome discloses unverified runtime coverage instead of
+	// implying a detailed verification that never happened.
+	RuntimeCheckSkipped string
 }
 
 // stateFileSuffix is appended to the destination path to form the sidecar
@@ -85,9 +92,11 @@ type Result struct {
 const stateFileSuffix = ".reconciler-state"
 
 // applyState is the durable record of the last reconcile pass over a target.
-// It stores a revision digest of the desired Compose bytes and whether an
-// apply is pending, so a later invocation can recover from a failed or
-// interrupted redeploy. The record never contains file content or secrets.
+// It stores a revision digest of the desired Compose bytes, whether an apply
+// is pending, and the bounded runtime-repair ledger, so a later invocation can
+// recover from a failed or interrupted redeploy without re-creating an app
+// whose runtime condition never changes. The record never contains file
+// content or secrets.
 type applyState struct {
 	// Revision is the hex sha256 digest of the desired Compose bytes whose
 	// apply was recorded.
@@ -101,7 +110,37 @@ type applyState struct {
 	// the pass has verified convergence. A pending record means the apply was
 	// interrupted or unverified and must be redone.
 	Pending bool `json:"pending"`
+	// RuntimePending marks a pending claim whose only outstanding work is a
+	// bounded runtime-repair dispatch: the managed files and the external
+	// revision were already converged when the claim was staged. A later pass
+	// recognizes it before the generic pending handling, so an interrupted
+	// repair cannot bypass the attempt cap through the normal retry path.
+	RuntimePending bool `json:"runtimePending,omitempty"`
+	// RuntimeRepairs is the bounded ledger of runtime-only repair dispatches
+	// spent on a desired revision.
+	RuntimeRepairs runtimeRepairs `json:"runtimeRepairs,omitempty"`
 }
+
+// runtimeRepairs is the bounded runtime-repair ledger inside the apply
+// record. Attempts are persisted with the pending claim before each dispatch,
+// so an interrupted dispatch still spends its attempt.
+type runtimeRepairs struct {
+	// Revision is the digest of the desired bytes the counted attempts belong
+	// to. The budget is per desired revision: a material new desired state
+	// starts a new budget, and an entry keyed to a different revision never
+	// counts against the current one.
+	Revision string `json:"revision,omitempty"`
+	// Attempts is the number of runtime-only repair dispatches spent on
+	// Revision.
+	Attempts int `json:"attempts"`
+}
+
+// runtimeRepairAttemptLimit is the number of runtime-only repair dispatches
+// allowed per unchanged desired revision. After a pass that still observes the
+// same drift, further automatic redeploys stop until the runtime is proven
+// healthy, the desired state changes materially, or an operator resets the
+// apply record as documented in docs/contract.md.
+const runtimeRepairAttemptLimit = 3
 
 // revisionOf returns the revision digest recorded for a set of desired bytes.
 func revisionOf(desired []byte) string {
@@ -118,6 +157,69 @@ func statePathOf(t Target) string {
 // encodeApplyState serializes a state record.
 func encodeApplyState(st applyState) ([]byte, error) {
 	return json.Marshal(st)
+}
+
+// runtimeLedgerError reports why the durable runtime-repair ledger cannot be
+// trusted alongside the record's claimed revision. A malformed ledger must
+// never silently refill the repair budget, so callers treat a malformed ledger
+// as a stop condition rather than a fresh budget.
+func (st applyState) runtimeLedgerError(rev string) error {
+	lr := st.RuntimeRepairs
+	switch {
+	case lr.Attempts < 0:
+		return fmt.Errorf("negative attempt count %d", lr.Attempts)
+	case lr.Attempts > runtimeRepairAttemptLimit:
+		return fmt.Errorf("attempt count %d exceeds the limit %d", lr.Attempts, runtimeRepairAttemptLimit)
+	case lr.Attempts > 0 && lr.Revision == "":
+		return fmt.Errorf("attempt count %d without a ledger revision", lr.Attempts)
+	case st.RuntimePending && (lr.Attempts == 0 || lr.Revision != rev):
+		return fmt.Errorf("runtime claim with attempts %d keyed to %q, want the claimed revision %q", lr.Attempts, lr.Revision, rev)
+	}
+	return nil
+}
+
+// runtimeAttempts reports how many runtime-only repair dispatches the record
+// shows as spent on the given desired revision. An entry keyed to a different
+// revision is a stale one that does not count against this revision. A
+// malformed ledger is an error and is never read as a fresh budget.
+func (st applyState) runtimeAttempts(rev string) (int, error) {
+	if err := st.runtimeLedgerError(rev); err != nil {
+		return 0, err
+	}
+	if st.RuntimeRepairs.Revision != rev {
+		return 0, nil
+	}
+	return st.RuntimeRepairs.Attempts, nil
+}
+
+// claimRecord builds the pending claim for an apply pass. An ordinary apply
+// carries the existing ledger over untouched, because the ledger is cleared
+// only by a verified recordApplied or replaced by a runtime dispatch claim, so
+// an interrupted ordinary apply never loses the count. A runtime-repair
+// dispatch replaces the ledger with the incremented budget for the claimed
+// revision and marks the claim runtime-origin.
+func claimRecord(st applyState, rev, external string, runtimeDispatch bool, attempts int) applyState {
+	claim := applyState{Revision: rev, External: external, Pending: true, RuntimeRepairs: st.RuntimeRepairs}
+	if runtimeDispatch {
+		claim.RuntimePending = true
+		claim.RuntimeRepairs = runtimeRepairs{Revision: rev, Attempts: attempts}
+	}
+	return claim
+}
+
+// runtimeExhaustedError reports a persistently unrecoverable unchanged runtime
+// condition after the attempt cap. It makes no mutation claim and states the
+// observed state, the reason, and the safe operator recovery.
+func runtimeExhaustedError(target Target, state truenas.AppEntryState, attempts int, findings []string) error {
+	return fmt.Errorf("reconcile: app %q still shows runtime drift after %d repair attempts on the unchanged desired revision and further automatic redeploys are stopped: %s. Observed state: %s. No changes were made. Recovery: deliver a material new desired revision, or reset the apply record by deleting the reconciler-owned sidecar %s with scheduling paused and no invocation active, which resets the entire apply record",
+		target.AppName, attempts, strings.Join(findings, "; "), state, statePathOf(target))
+}
+
+// runtimeMalformedLedgerError reports runtime drift that cannot be dispatched
+// because the durable ledger is malformed.
+func runtimeMalformedLedgerError(target Target, err error) error {
+	return fmt.Errorf("reconcile: app %q shows runtime drift but its durable runtime-repair ledger is malformed (%v); automatic runtime repair is stopped and no changes were made. Recovery: deliver a material new desired revision, or reset the apply record by deleting the reconciler-owned sidecar %s with scheduling paused and no invocation active",
+		target.AppName, err, statePathOf(target))
 }
 
 // Reconciler repairs one app target toward a read-only desired Compose file.
@@ -262,7 +364,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 		// include resolves at deploy time, then create the app with the external
 		// include. The create deploy applies the current bytes, so the applied
 		// record is written only after the create verifies and settles.
-		if err := r.writeApplyState(ctx, target, applyState{Revision: rev, External: desiredExternal, Pending: true}); err != nil {
+		if err := r.writeApplyState(ctx, target, claimRecord(st, rev, desiredExternal, false, 0)); err != nil {
 			return Result{}, err
 		}
 		if needWrite {
@@ -310,17 +412,64 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	// actual containers come from the settled app entry's active workloads,
 	// which the middleware derives from the live containers (see drift.go).
 	// The check is deliberately narrow: it runs only for a RUNNING or CRASHED
-	// app on an otherwise converged path, only when the document parses inside
-	// the verified subset, and only when the app reports containers. A STOPPED
-	// app is never judged, because removing every container of an app is
-	// indistinguishable from an operator stop at the API level and the
-	// reconciler never starts a stopped app. An indeterminate document or an
-	// app reporting no containers skips the check rather than guessing.
-	expected, runtimeFindings, err := r.runtimeDrift(desired, settledApp)
-	if err != nil {
-		return Result{}, err
+	// app that reports containers and only when the document parses inside
+	// the verified subset. A stopped app is never judged, because removing
+	// every container of an app is indistinguishable from an operator stop at
+	// the API level and the reconciler never starts a stopped app. A skipped
+	// check is reported as skipped, never read as verified convergence.
+	coverage := r.runtimeDrift(desired, settledApp)
+	runtimeRepair := coverage.Judged && len(coverage.Findings) > 0
+
+	// A healthy app whose detailed runtime coverage was skipped discloses the
+	// skip on the result, so the converged outcome never implies a detailed
+	// verification that did not happen. A deliberately stopped app is an
+	// intentional state, not skipped verification, and its state is visible
+	// in FinalState instead.
+	if settled == truenas.AppStateRunning && !coverage.Judged && coverage.Skipped != "" {
+		res.RuntimeCheckSkipped = coverage.Skipped
 	}
-	runtimeRepair := len(runtimeFindings) > 0
+
+	// runtimeOnly marks a pass whose only possible work is runtime repair: no
+	// file drift, no external change, and no pending or stale apply. Changed
+	// input and interrupted applies recover through the ordinary apply path
+	// and are never bound by the runtime budget.
+	runtimeOnly := !needWrite && !externalChanged && !uncertain && !stale
+
+	// 5c. Recognize a valid runtime-origin pending claim before the generic
+	// pending handling, so an interrupted or failed repair resumes under the
+	// attempt cap instead of retrying without bound through the normal path.
+	if st.Pending && st.RuntimePending && st.Revision == rev && st.External == desiredExternal && !needWrite && !externalChanged {
+		return r.resumeRuntimeRepair(ctx, target, rev, desiredExternal, settledApp, coverage, st, res)
+	}
+
+	// 5d. Fail closed on an explicitly unhealthy native state the runtime
+	// comparison did not judge. A pass with nothing else to do against a
+	// CRASHED app and no judged drift findings reports a failure with an
+	// actionable diagnostic and makes no write and no redeploy: the reconciler
+	// never claims runtime convergence of a known unhealthy state.
+	if runtimeOnly && settled == truenas.AppStateCrashed && !runtimeRepair {
+		reason := coverage.Skipped
+		if reason == "" {
+			reason = fmt.Sprintf("the app reports state %q but its containers show no drift", settled)
+		}
+		return res, fmt.Errorf("reconcile: app %q is CRASHED and runtime coverage was not judged (%s); refusing to claim convergence and making no changes. Inspect the app's containers, and provide a desired Compose document inside the supported subset so a later pass can judge and repair it", target.AppName, reason)
+	}
+
+	// 5e. Bound runtime-only dispatches: a persistently unrecoverable unchanged
+	// runtime condition stops further automatic redeploys once the cap is
+	// reached, and a malformed ledger fails closed the same way instead of
+	// silently refilling the budget.
+	var repairAttempts int
+	if runtimeRepair && runtimeOnly {
+		attempts, err := st.runtimeAttempts(rev)
+		if err != nil {
+			return res, runtimeMalformedLedgerError(target, err)
+		}
+		if attempts >= runtimeRepairAttemptLimit {
+			return res, runtimeExhaustedError(target, settled, attempts, coverage.Findings)
+		}
+		repairAttempts = attempts
+	}
 
 	// 6. A verified-applied revision and external revision with converged files
 	// and no runtime drift is a true no-op: no mutation and no state write.
@@ -331,8 +480,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 
 	// 7. Apply pass. Claim the apply before the first mutation so an
 	// interruption after any mutation leaves a durable pending record that a
-	// later pass recovers from.
-	if err := r.writeApplyState(ctx, target, applyState{Revision: rev, External: desiredExternal, Pending: true}); err != nil {
+	// later pass recovers from. A runtime-repair dispatch increments and
+	// persists its budget before the redeploy, so a claim write failure never
+	// dispatches and an interrupted dispatch still spends its attempt.
+	claim := claimRecord(st, rev, desiredExternal, runtimeRepair && runtimeOnly, repairAttempts+1)
+	if err := r.writeApplyState(ctx, target, claim); err != nil {
 		return Result{}, err
 	}
 
@@ -378,9 +530,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 			// The redeploy was triggered by runtime drift, so recovery is only
 			// claimed once the live containers actually match the declared
 			// services. A redeploy that settles but leaves the drift in place
-			// is a failed repair: the pending claim stays staged and a later
-			// pass retries it, and the findings are reported verbatim.
-			if findings := runtimeDriftFindings(expected, finalApp.Workloads.ContainerDetails); len(findings) > 0 {
+			// is a failed repair: the runtime-origin pending claim and its
+			// spent attempt stay staged, a later pass resumes it under the
+			// cap, and the findings are reported verbatim.
+			if findings := runtimeDriftFindings(coverage.Expected, finalApp.Workloads.ContainerDetails); len(findings) > 0 {
 				return res, fmt.Errorf("reconcile: app %q still shows runtime drift after redeploy: %s", target.AppName, strings.Join(findings, "; "))
 			}
 		}
@@ -633,30 +786,102 @@ func (r *Reconciler) settle(ctx context.Context, appName string) (*truenas.App, 
 	}
 }
 
+// runtimeCoverage reports what the runtime drift check could judge for a
+// settled app.
+type runtimeCoverage struct {
+	// Judged is true when the comparison ran; Findings is then complete for
+	// the declared services.
+	Judged bool
+	// Expected is the parsed set of declared services and container counts.
+	// Only meaningful when Judged.
+	Expected []expectedService
+	// Findings are the drift discrepancies. Only meaningful when Judged.
+	Findings []string
+	// Skipped explains why the check could not judge the app. Empty when
+	// Judged. A skipped check must never be read as verified convergence.
+	Skipped string
+}
+
 // runtimeDrift compares the settled app's live containers with the services
-// the desired Compose document declares. It returns the expected services and
-// any findings; both are empty when the check does not apply, which is the
-// case for an app that is not RUNNING or CRASHED, a document outside the
-// verified subset, or an app that reports no containers. A RUNNING app always
-// reports at least one container under the verified middleware semantics, so
-// an empty container set means the reply shape is not one the detector
-// understands and it refuses to judge rather than declare everything missing.
-func (r *Reconciler) runtimeDrift(desired []byte, app *truenas.App) ([]expectedService, []string, error) {
+// the desired Compose document declares. It never mutates. A check that does
+// not apply is reported as skipped with a reason, never as an empty result:
+// the caller distinguishes a judged app from one whose coverage was skipped,
+// so an unjudged unhealthy app fails closed and a healthy app discloses the
+// skip instead of implying detailed verification.
+func (r *Reconciler) runtimeDrift(desired []byte, app *truenas.App) runtimeCoverage {
 	if app.State != truenas.AppStateRunning && app.State != truenas.AppStateCrashed {
-		return nil, nil, nil
+		return runtimeCoverage{Skipped: fmt.Sprintf("the app is in state %q, which the drift check never judges", app.State)}
 	}
 	if len(app.Workloads.ContainerDetails) == 0 {
-		return nil, nil, nil
+		// A RUNNING app always reports at least one container under the
+		// verified middleware semantics, so an empty container set means the
+		// reply shape is not one the detector understands and it refuses to
+		// judge rather than declare everything missing.
+		return runtimeCoverage{Skipped: "the app reports no live containers"}
 	}
 	expected, err := parseExpectedServices(desired)
 	if err != nil {
 		// Indeterminate: the document uses constructs outside the verified
-		// subset, so the expected service set cannot be established. Skipping
-		// the check defers repair; it never mutates or reports convergence of
-		// a state that was never judged.
-		return nil, nil, nil
+		// subset, so the expected service set cannot be established without
+		// guessing. Skipping defers repair; it never mutates.
+		return runtimeCoverage{Skipped: "the desired Compose document is outside the supported subset"}
 	}
-	return expected, runtimeDriftFindings(expected, app.Workloads.ContainerDetails), nil
+	return runtimeCoverage{Judged: true, Expected: expected, Findings: runtimeDriftFindings(expected, app.Workloads.ContainerDetails)}
+}
+
+// resumeRuntimeRepair resumes a runtime-origin pending claim: an interrupted
+// or failed runtime-repair dispatch whose managed files and external revision
+// were already converged when the claim was staged. It runs before the
+// generic pending handling, so the attempt cap cannot be bypassed through the
+// normal retry path. A proven-healthy runtime clears the claim and the ledger
+// without a redeploy. Remaining drift spends one more attempt only within the
+// cap, persisting the incremented claim before the dispatch. A pass that
+// cannot judge the runtime neither clears the ledger nor spends an attempt and
+// reports that the claim could not be verified.
+func (r *Reconciler) resumeRuntimeRepair(ctx context.Context, target Target, rev, desiredExternal string, settledApp *truenas.App, coverage runtimeCoverage, st applyState, res Result) (Result, error) {
+	if !coverage.Judged {
+		return res, fmt.Errorf("reconcile: app %q has an interrupted runtime-repair claim that this pass cannot judge (%s); no changes were made, no attempt was spent, and the claim is kept for a later pass or operator review", target.AppName, coverage.Skipped)
+	}
+	if len(coverage.Findings) == 0 {
+		if settledApp.State == truenas.AppStateCrashed {
+			return res, fmt.Errorf("reconcile: app %q reports state CRASHED but its containers show no drift; refusing to claim convergence and making no changes", target.AppName)
+		}
+		// Proof of health: the settled runtime matches every declared service,
+		// so the interrupted repair's outcome is proven converged. Recording
+		// the apply clears the claim and the ledger.
+		if err := r.recordApplied(ctx, target, rev, desiredExternal); err != nil {
+			return res, err
+		}
+		res.Converged = true
+		return res, nil
+	}
+	attempts, err := st.runtimeAttempts(rev)
+	if err != nil {
+		return res, runtimeMalformedLedgerError(target, err)
+	}
+	if attempts >= runtimeRepairAttemptLimit {
+		return res, runtimeExhaustedError(target, settledApp.State, attempts, coverage.Findings)
+	}
+	// Persist the incremented claim before dispatching, so an interrupted
+	// dispatch still spends its attempt.
+	claim := applyState{Revision: rev, External: desiredExternal, Pending: true, RuntimePending: true, RuntimeRepairs: runtimeRepairs{Revision: rev, Attempts: attempts + 1}}
+	if err := r.writeApplyState(ctx, target, claim); err != nil {
+		return res, err
+	}
+	finalApp, err := r.redeployAndVerify(ctx, target)
+	if err != nil {
+		return res, err
+	}
+	if findings := runtimeDriftFindings(coverage.Expected, finalApp.Workloads.ContainerDetails); len(findings) > 0 {
+		return res, fmt.Errorf("reconcile: app %q still shows runtime drift after redeploy: %s", target.AppName, strings.Join(findings, "; "))
+	}
+	if err := r.recordApplied(ctx, target, rev, desiredExternal); err != nil {
+		return res, err
+	}
+	res.Actions = append(res.Actions, Action{Kind: RepairRuntimeAction, App: target.AppName, Path: target.Path})
+	res.Converged = true
+	res.FinalState = finalApp.State
+	return res, nil
 }
 
 // owned reports whether the app's stored configuration already references the

@@ -214,6 +214,9 @@ func TestReconcileRuntimeProfilesDocumentSkipsDriftCheck(t *testing.T) {
 	if len(res.Actions) != 0 {
 		t.Errorf("Actions = %v, want none for an indeterminate profiled document", res.Actions)
 	}
+	if res.RuntimeCheckSkipped == "" {
+		t.Error("RuntimeCheckSkipped is empty, want the skip disclosed")
+	}
 	if f.hasCall("RedeployApp") {
 		t.Error("a profiled document must not trigger a redeploy")
 	}
@@ -228,6 +231,9 @@ func TestReconcileRuntimeIndeterminateDocumentSkipsDriftCheck(t *testing.T) {
 	}
 	if len(res.Actions) != 0 {
 		t.Errorf("Actions = %v, want none for an indeterminate document", res.Actions)
+	}
+	if res.RuntimeCheckSkipped == "" {
+		t.Error("RuntimeCheckSkipped is empty, want the skip disclosed")
 	}
 	if f.hasCall("RedeployApp") {
 		t.Error("an indeterminate document must not trigger a redeploy")
