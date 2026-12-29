@@ -19,8 +19,9 @@ A release is cut by pushing a semantic version tag that matches
 `v[major].[minor].[patch]` (for example `v0.1.0`). The Release workflow
 builds both platforms, pushes the version tags, and then pulls the published
 artifact on a clean runner and runs the offline smoke test: manifest
-platforms, non-root runtime user, static binary, CA certificates, and the
-writable non-root lock directory. The workflow log records the exact revision,
+platforms, non-root runtime user, static binary, CA certificates, the
+writable non-root lock directory, and anonymous readability of the published
+package. The workflow log records the exact revision,
 tag, digest, and architectures.
 
 Pull a pinned release:

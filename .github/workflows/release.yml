@@ -3,8 +3,9 @@ name: Release
 # A release is cut by pushing a semantic version tag that matches
 # v[major].[minor].[patch]. The tag build publishes one multi-platform
 # manifest per release to GitHub Container Registry and then smoke-tests
-# the published artifact from a clean runner. Every published tag is an
-# immutable semantic version; there is no floating latest tag.
+# the published artifact from a clean runner. Published tags are exact
+# semantic versions that are never re-published by convention; there is no
+# floating latest tag.
 on:
   push:
     tags:
@@ -53,13 +54,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Derive immutable semantic version tags
+      - name: Derive semantic version tags
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
-          # Only exact semantic versions are published, so every tag stays
-          # immutable and deployments can pin a tag or a digest.
+          # Only exact semantic versions are published, so deployments can
+          # pin a tag or a digest; a tag is never re-published by convention.
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern=v{{version}}
@@ -112,7 +113,7 @@ jobs:
         run: |
           set -eu
           # The runner has no locally preloaded image: this pull comes from
-          # the registry, and the tag is the immutable release tag.
+          # the registry, and the tag is the pinned release tag.
           docker pull "${IMAGE}:${TAG}"
           docker image inspect --format 'pinned user: {{.Config.User}}' "${IMAGE}:${TAG}"
           docker image inspect --format 'repo digest: {{index .RepoDigests 0}}' "${IMAGE}:${TAG}"
@@ -231,3 +232,22 @@ jobs:
             -compose /srv/desired-compose.yml)
           echo "$paused_output"
           echo "$paused_output" | grep -q 'paused'
+
+      - name: Prove anonymous public readability
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          DIGEST: ${{ needs.release.outputs.digest }}
+        run: |
+          set -eu
+          # Every step above used the workflow's registry login. This final
+          # check proves the published package is readable without
+          # credentials, which is what Doco CD runners and every other public
+          # consumer rely on. The throwaway Docker config directory gives the
+          # CLI no saved credential, and the reference is the exact manifest
+          # digest this release just built and pushed. Pull only; no run.
+          case "$DIGEST" in
+            sha256:*) reference="${IMAGE}@${DIGEST}" ;;
+            *) reference="${IMAGE}@sha256:${DIGEST}" ;;
+          esac
+          config_dir=$(mktemp -d)
+          docker --config "$config_dir" pull "$reference"
