@@ -5,20 +5,51 @@ produces one static Go binary, and the final image is `scratch` plus CA
 certificates. It runs as the unprivileged numeric user `65532:65532`, has no
 shell, no package manager, and no entrypoint beyond the binary itself.
 
+## Published image
+
+Release builds are published to GitHub Container Registry as
+`ghcr.io/timothystewart6/truenas-app-reconciler`, a public multi-platform
+image for `linux/amd64` and `linux/arm64`. Every release is one multi-platform
+manifest with two immutable semantic version tags (`X.Y.Z` and `vX.Y.Z`);
+there is no floating `latest` tag.
+
+A release is cut by pushing a semantic version tag that matches
+`v[major].[minor].[patch]` (for example `v0.1.0`). The Release workflow
+builds both platforms, pushes the immutable tags, and then pulls the published
+artifact on a clean runner and runs the offline smoke test: manifest
+platforms, non-root runtime user, static binary, CA certificates, and the
+writable non-root lock directory. The workflow log records the exact revision,
+tag, digest, and architectures.
+
+Pull a pinned release:
+
+```sh
+docker pull ghcr.io/timothystewart6/truenas-app-reconciler:v0.1.0
+```
+
+Reference the exact tag, or the stronger digest, in your deployment:
+
+```sh
+docker pull ghcr.io/timothystewart6/truenas-app-reconciler@sha256:<digest>
+```
+
+The registry credentials are the workflow's own `GITHUB_TOKEN` with
+`packages: write` on the Release job only; nothing is baked into the image,
+passed as a build argument, or written to the repository.
+
 ## Build
 
-Build from the repository root with the Docker CLI or any BuildKit-compatible
-builder:
+The image can also be built locally from the repository root with the Docker
+CLI or any BuildKit-compatible builder:
 
 ```sh
 docker build -t truenas-app-reconciler:<version> .
 ```
 
 Pin `<version>` to the revision you deploy (for example a release tag or the
-commit SHA) and reference that exact tag or digest in your deployment; the
-image is not published to a registry by this repository. The build stage uses
-`golang:1.26.12`, matching the `go` directive, and compiles with
-`CGO_ENABLED=0 -trimpath`, so the binary has no libc dependency.
+commit SHA) and reference that exact tag or digest in your deployment. The
+build stage uses `golang:1.26.12`, matching the `go` directive, and compiles
+with `CGO_ENABLED=0 -trimpath`, so the binary has no libc dependency.
 
 ## Runtime contract
 
