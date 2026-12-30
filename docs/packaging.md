@@ -60,15 +60,16 @@ with `CGO_ENABLED=0 -trimpath`, so the binary has no libc dependency.
 ## Runtime contract
 
 The container runs exactly the [invocation contract](entrypoint.md): one
-reconcile of one explicitly declared app, then exit. Nothing about credentials
-changes: they are injected at runtime through the environment and never
-accepted as flags.
+reconcile of one explicitly declared app, or in batch mode one reconcile of
+every app discovered under `-apps-dir` for one machine, then exit. Nothing
+about credentials changes: they are injected at runtime through the
+environment and never accepted as flags.
 
 | Input | How it reaches the container |
 | --- | --- |
-| `-app`, `-path`, `-compose`, `-managed-file`, `-allowed-root`, `-lock-dir`, `-external-revision-marker`, `-settle-timeout`, `-maintenance-pause` | Container `command` (or the image `ENTRYPOINT` arguments) in your deployment definition. |
+| `-app`, `-path`, `-compose`, `-managed-file`, `-allowed-root`, `-apps-dir`, `-destination-root`, `-lock-dir`, `-external-revision-marker`, `-settle-timeout`, `-maintenance-pause` | Container `command` (or the image `ENTRYPOINT` arguments) in your deployment definition. |
 | `TRUENAS_URL`, `TRUENAS_USERNAME`, `TRUENAS_API_KEY`, optional transfer identity, optional pinned API version | Container environment, injected by the scheduler from your secret provider. |
-| Desired Compose file and managed file sources | Read-only bind mount or copied files at the paths you pass to `-compose` and `-managed-file`. |
+| Desired Compose file(s) and managed file sources | Read-only bind mount or copied files at the paths you pass to `-compose`, `-managed-file`, or `-apps-dir` (in batch mode the desired tree usually arrives baked into the image by the Doco CD remote build, see [dococd.md](dococd.md)). |
 | Cross-process lock directory (`-lock-dir`) | A writeable directory shared by every invocation of one runner, for example a named volume or host directory mounted into each invocation. `flock(2)` is host-local. The image ships `/run/locks` owned by the non-root user, so a fresh named volume mounted there works without extra setup; for a host directory mount, make it writeable by that user. |
 | External revision marker (`-external-revision-marker`) | A read-only mount of the directory where your delivery process publishes the atomic marker. The helper only reads it. |
 

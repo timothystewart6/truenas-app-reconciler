@@ -10,7 +10,7 @@ A successful deployment isn't enough. If a Compose file, application registratio
 
 ## How it will work
 
-Doco CD runs a small container on Git changes and periodically. Each invocation receives one desired Compose file and an explicit TrueNAS app and destination mapping. The reconciler compares actual and desired state, uses the native TrueNAS API to repair drift, waits for jobs to finish, and exits. A converged app is left alone.
+Doco CD runs a small container on Git changes and periodically. Each invocation receives one desired Compose file and an explicit TrueNAS app and destination mapping, or in batch mode a directory tree of per-app Compose files for one machine and reconciles every app it discovers through one shared client and one inventory scan, reporting a single aggregate outcome. The reconciler compares actual and desired state, uses the native TrueNAS API to repair drift, waits for jobs to finish, and exits. A converged app is left alone.
 
 Git owns desired configuration, Doco CD owns scheduling and deployment of the helper, and TrueNAS owns the application and container lifecycle. The helper doesn't need SSH, a mounted TrueNAS dataset, a Docker socket, or Docker-in-Docker.
 

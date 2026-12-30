@@ -75,6 +75,41 @@ func TestVersionAndPing(t *testing.T) {
 	}
 }
 
+// TestConcurrentFirstCallsLoginOnce covers the batch reconciler's shared
+// client: concurrent first calls must share one auth.login_ex handshake
+// instead of racing duplicate logins onto the fresh connection.
+func TestConcurrentFirstCallsLoginOnce(t *testing.T) {
+	srv := newMockServer(t)
+	c, err := New(testConfig(t, srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	const callers = 8
+	errs := make([]error, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = c.Ping(context.Background())
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d: %v", i, err)
+		}
+	}
+	if n := srv.countMethod("auth.login_ex"); n != 1 {
+		t.Fatalf("auth.login_ex calls = %d, want 1 shared handshake", n)
+	}
+}
+
 func TestLoginAuthErrMapsToUnauthorized(t *testing.T) {
 	srv2 := newRejectingServer(t)
 	c, err := New(Config{
@@ -220,6 +255,159 @@ func TestContainerIDsAliveOnlyOption(t *testing.T) {
 	}
 	if len(containers) != 2 {
 		t.Fatalf("Containers = %d", len(containers))
+	}
+}
+
+func TestInventoryPaging(t *testing.T) {
+	srv := newMockServer(t)
+	srv.setApps(45)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	entries, err := c.Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 45 {
+		t.Fatalf("inventory = %d, want 45", len(entries))
+	}
+	if entries[0].Name != "reconciler-app-000" || entries[44].Name != "reconciler-app-044" {
+		t.Fatalf("first = %q last = %q, want the full ordered set", entries[0].Name, entries[44].Name)
+	}
+	offsets := srv.appQueryOffsetsSeen()
+	wantOffsets := []int{0, 20, 40}
+	if len(offsets) != len(wantOffsets) {
+		t.Fatalf("offsets = %v, want %v", offsets, wantOffsets)
+	}
+	for i := range offsets {
+		if offsets[i] != wantOffsets[i] {
+			t.Fatalf("offsets = %v, want %v", offsets, wantOffsets)
+		}
+	}
+}
+
+func TestInventoryRetrievesConfigAndCustomApp(t *testing.T) {
+	srv := newMockServer(t)
+	srv.mu.Lock()
+	srv.appRows = []map[string]any{
+		{
+			"name":       "plex",
+			"state":      "RUNNING",
+			"custom_app": true,
+			"config": map[string]any{
+				"include": []any{"/mnt/pool/apps/plex/compose.yaml"},
+				"services": map[string]any{
+					"plex": map[string]any{"image": "plexinc/pms-docker:1.43.6.11212-fa660d0cd"},
+				},
+			},
+			"active_workloads": map[string]any{
+				"containers":        1,
+				"container_details": []any{map[string]any{"id": "abc123", "service_name": "plex", "image": "plex:1", "state": "running"}},
+			},
+		},
+		{
+			"name":             "catalog-app",
+			"state":            "STOPPED",
+			"custom_app":       false,
+			"active_workloads": map[string]any{"containers": 0, "container_details": []any{}},
+		},
+	}
+	srv.mu.Unlock()
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	entries, err := c.Inventory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("inventory = %d, want 2", len(entries))
+	}
+	plex := entries[0]
+	if plex.Name != "plex" || !plex.CustomApp || plex.State != AppStateRunning {
+		t.Fatalf("plex entry = %+v", plex)
+	}
+	if plex.Workloads.Containers != 1 || len(plex.Workloads.ContainerDetails) != 1 {
+		t.Fatalf("plex workloads = %+v", plex.Workloads)
+	}
+	include, ok := plex.Config["include"].([]any)
+	if !ok || len(include) != 1 || include[0] != "/mnt/pool/apps/plex/compose.yaml" {
+		t.Fatalf("plex config include = %v", plex.Config["include"])
+	}
+	catalog := entries[1]
+	if catalog.Name != "catalog-app" || catalog.CustomApp {
+		t.Fatalf("catalog entry = %+v", catalog)
+	}
+	// The inventory requests the config projection through the supported
+	// query-options.extra.retrieve_config option.
+	options := srv.appQueryOptionsSeen()
+	if len(options) == 0 {
+		t.Fatal("no app.query options recorded")
+	}
+	extra, ok := options[0]["extra"].(map[string]any)
+	if !ok || extra["retrieve_config"] != true {
+		t.Fatalf("options extra = %v, want retrieve_config true", options[0]["extra"])
+	}
+	selectFieldsRaw, ok := options[0]["select"].([]any)
+	if !ok {
+		t.Fatalf("options select = %v", options[0]["select"])
+	}
+	var selectFields []string
+	for _, field := range selectFieldsRaw {
+		s, ok := field.(string)
+		if !ok {
+			t.Fatalf("options select = %v", options[0]["select"])
+		}
+		selectFields = append(selectFields, s)
+	}
+	for _, want := range []string{"name", "state", "active_workloads", "custom_app", "config"} {
+		found := false
+		for _, field := range selectFields {
+			if field == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("select %v missing %q", selectFields, want)
+		}
+	}
+}
+
+func TestDockerStatus(t *testing.T) {
+	srv := newMockServer(t)
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	status, err := c.DockerStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "RUNNING" {
+		t.Fatalf("status = %q, want RUNNING", status)
+	}
+	srv.setDockerStatus("FAILED")
+	status, err = c.DockerStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "FAILED" {
+		t.Fatalf("status = %q, want FAILED", status)
+	}
+}
+
+func TestDockerStatusError(t *testing.T) {
+	srv := newMockServer(t)
+	srv.dispatchFn = func(req *rpcRequest) (*rpcResponse, bool) {
+		if req.Method == "docker.status" {
+			return errorResp(req.ID, &rpcError{Code: errCodeTrueNASCall, Message: "docker is not running", Data: json.RawMessage(`{"errname":"EINVAL"}`)}), true
+		}
+		return srv.dispatch(req)
+	}
+	c, _ := New(testConfig(t, srv))
+	defer c.Close()
+
+	if _, err := c.DockerStatus(context.Background()); err == nil {
+		t.Fatal("expected an error for a failed docker.status call")
 	}
 }
 

@@ -130,6 +130,18 @@ listing needs CATALOG_READ.
   active_workloads) to keep responses far below the WebSocket message bound;
   an unfiltered query on a populated system exceeded that bound before this
   was fixed.
+
+  The batch inventory (`Inventory`) uses the same bounded paging with a
+  wider `select` (name, state, active_workloads, custom_app, config) plus
+  the supported `extra: {retrieve_config: true}` query option, so one paged
+  scan indexes every app's registration configuration instead of one
+  `app.config` call per app. Source-verified against TS-25.10.10
+  `plugins/apps/ix_apps/query.py`: `retrieve_config` attaches the stored
+  compose document verbatim (the same shape `app.config` returns) to each
+  custom app entry, `custom_app` comes from the app metadata, and an app
+  query answers an empty list when the middleware's Docker state validation
+  fails. The last point is why batch callers must check `docker.status`
+  before inferring that an app is missing from an inventory.
 - Catalog listing is `app.available` and `app.latest` (CATALOG_READ), which
   replace the old `available_apps`.
 
@@ -150,9 +162,12 @@ listing needs CATALOG_READ.
 - Change events: `app.query` emits ADDED, CHANGED, REMOVED. Subscribe with
   `core.subscribe [event]` or consume `collection_update` notifications.
 - The `docker.*` namespace in 25.10 has no raw container API; `docker.status`
-  returns {description, status}. Per-container health is not exposed via the
-  API. Runtime drift detection must account for this limitation. The reconciler
-  does not use SSH.
+  returns {description, status} (DOCKER_READ). Per-container health is not
+  exposed via the API. Runtime drift detection must account for this
+  limitation. The reconciler does not use SSH. Batch callers use
+  `docker.status` as an inventory guard: only RUNNING makes the inventory
+  trustworthy for absence inference, because `app.query` returns an empty
+  list when the middleware's Docker state validation fails.
 - Source-verified against TS-25.10.10 `plugins/apps/ix_apps/query.py`: the app
   state is derived from the live containers per app query, not stored. Any
   crashed container makes the app CRASHED; any created or starting container
@@ -316,6 +331,7 @@ Package `internal/truenas`:
 - `Version(ctx) (string, error)`, `Ping(ctx) (string, error)`
 - `Apps(ctx)`, `FindAppByName(ctx, name)`, `AppConfig(ctx, name)`,
   `ContainerIDs(ctx, name, aliveOnly)`, `Containers(ctx, name)`
+- `Inventory(ctx) ([]InventoryEntry, error)`, `DockerStatus(ctx) (string, error)`
 - `CreateApp(ctx, CreateAppRequest)`, `UpdateApp(ctx, name, yaml)`,
   `RedeployApp(ctx, name)`, `StartApp(ctx, name)`, `StopApp(ctx, name)`
 - `Job(ctx, handle)`, `WaitJob(ctx, handle)`, `Abort(ctx, handle)`
@@ -330,6 +346,10 @@ incoming requests and therefore do not bound outgoing replies, so app query
 and list calls are bounded at the source instead, with server-side filter
 and paged listing. In-flight calls that fail on transport loss are returned
 wrapped in `ErrConnection` for `errors.Is`.
+Concurrent first calls on one session share a single `auth.login_ex`
+handshake: later callers wait for the in-flight login instead of issuing
+duplicate logins on the fresh connection, which the batch reconciler's
+concurrent readers rely on.
 `Client.Close` is permanent: pending calls and later calls on a closed
 session fail with `ErrConnection`, and a `WaitJob` poll in flight when the
 client is closed returns immediately with that error instead of retrying, so
@@ -348,7 +368,9 @@ shutdown ordering does not need to cancel waits.
   abort, multipart upload with transfer identity, download read flow and
   missing-file mapping, the pinned `/api/v25.10.5` route, in-flight
   connection failure wrapping, error mapping, concurrent call correlation,
-  and close semantics.
+  close semantics, the batch inventory paged scan with `extra.retrieve_config`
+  and `custom_app` entries, `docker.status` success and error mapping, and one
+  shared `auth.login_ex` handshake for concurrent first calls.
 - The app and container state derivation above is source-verified against the
   pinned TS-25.10.10 middleware (`plugins/apps/ix_apps/query.py`,
   `resources.py`, `compose_utils.py`) and probed locally with Docker Compose

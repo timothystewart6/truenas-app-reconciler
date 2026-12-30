@@ -1,9 +1,10 @@
 // Command truenas-app-reconciler is the minimal one-shot entry point for the
-// reconciler library. One invocation reconciles one explicitly declared app:
-// it compares the desired Compose file and any additionally managed non-secret
-// files against the TrueNAS target, repairs drift through the supported
-// middleware API, verifies the result, prints a human-readable outcome, and
-// exits nonzero on failure.
+// reconciler library. One invocation reconciles one explicitly declared app,
+// or in batch mode every app discovered under a desired Compose directory for
+// one TrueNAS machine: it compares the desired Compose file and any
+// additionally managed non-secret files against the TrueNAS target, repairs
+// drift through the supported middleware API, verifies the result, prints a
+// human-readable outcome, and exits nonzero on failure.
 //
 // Credentials are injected at runtime through the environment and are never
 // accepted as flags, never logged, and redacted from any error output. The
@@ -24,7 +25,9 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/timothystewart6/truenas-app-reconciler/internal/batch"
 	"github.com/timothystewart6/truenas-app-reconciler/internal/reconcile"
 	"github.com/timothystewart6/truenas-app-reconciler/internal/truenas"
 )
@@ -43,7 +46,9 @@ const (
 const usageText = `Usage: truenas-app-reconciler -app NAME -path DEST -compose FILE [flags]
 
 Reconcile one TrueNAS custom app against one desired Compose file and any
-additional managed non-secret files, then exit.
+additional managed non-secret files, then exit. In batch mode, reconcile
+every app discovered under a desired Compose directory for one TrueNAS
+machine, then exit with one aggregate outcome.
 
 Flags:
   -app string                  TrueNAS app name to reconcile (required)
@@ -52,6 +57,11 @@ Flags:
   -managed-file DEST=SOURCE    additionally managed non-secret file, DEST is the
                                absolute dataset path and SOURCE a local file; repeatable
   -allowed-root string         optional dataset root every managed path must live under
+  -apps-dir string             batch mode: directory of per-app desired Compose files,
+                               one <name>/compose.yaml per app (required with
+                               -destination-root)
+  -destination-root string     batch mode: absolute dataset root each discovered app's
+                               Compose file maps under (required with -apps-dir)
   -maintenance-pause           operator maintenance hold: perform no writes
                                and no app mutations, report the pause, and exit 0
   -lock-dir string             optional runner-local directory for cross-process
@@ -63,6 +73,17 @@ Flags:
                                published by the delivery process (see docs/entrypoint.md)
   -settle-timeout duration     optional bound on waiting for a transitional app to settle
 
+Batch mode (-apps-dir with -destination-root) discovers every
+<apps-dir>/<name>/compose.yaml offline, maps it to app NAME and destination
+<destination-root>/<name>/compose.yaml, and reconciles each app through the
+same one-shot semantics, sharing one client and one inventory scan. It cannot
+be mixed with single-app flags (-app, -path, -compose, -managed-file,
+-external-revision-marker) or -allowed-root; batch mode enforces the
+canonical destination root. Unsafe or incomplete batch input (symlinks,
+non-regular files, duplicate destinations, empty discovery, unreadable scan)
+exits 2 before any TrueNAS call; an empty or malformed per-app Compose file
+rejects only that app, keeps its last good file, and exits 1.
+
 Connection settings come from the environment, never from flags:
   TRUENAS_URL                  TrueNAS base URL, for example https://truenas.example
   TRUENAS_USERNAME             account the app API key belongs to
@@ -71,7 +92,7 @@ Connection settings come from the environment, never from flags:
   TRUENAS_TRANSFER_USERNAME    optional transfer account; defaults to TRUENAS_USERNAME
   TRUENAS_API_VERSION          optional pinned API version, for example 25.10.5
 
-Exit codes: 0 converged or a reported maintenance pause, 1 reconcile failed or cancelled, 2 invalid invocation.`
+Exit codes: 0 converged or a reported maintenance pause, 1 reconcile failed, deferred, or cancelled, 2 invalid invocation or unsafe batch input.`
 
 // managedFileFlag collects repeated -managed-file DEST=SOURCE values.
 type managedFileFlag []string
@@ -102,12 +123,37 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 	composeSrc := fs.String("compose", "", "local path of the desired Compose file")
 	fs.Var(&managed, "managed-file", "additional managed non-secret file as DEST=SOURCE")
 	allowedRoot := fs.String("allowed-root", "", "optional dataset root for every managed path")
+	appsDir := fs.String("apps-dir", "", "batch mode: directory of per-app desired Compose files")
+	destRoot := fs.String("destination-root", "", "batch mode: absolute dataset root for discovered apps")
 	lockDir := fs.String("lock-dir", "", "optional runner-local cross-process exclusion lock directory")
 	maintenancePause := fs.Bool("maintenance-pause", false, "operator maintenance hold: make no changes and exit")
 	markerPath := fs.String("external-revision-marker", "", "atomic external revision marker published by the delivery process")
 	settleTimeout := fs.Duration("settle-timeout", 0, "optional bound on waiting for a transitional app to settle")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
+	}
+	// Mode gating: single-app mode and batch mode are exclusive, and batch
+	// mode needs both of its flags. An incomplete or mixed invocation is a
+	// usage error reported before any TrueNAS call.
+	batchRequested := *appsDir != "" || *destRoot != ""
+	singleRequested := *appName != "" || *destPath != "" || *composeSrc != "" || len(managed) > 0 || *markerPath != ""
+	if batchRequested && singleRequested {
+		fmt.Fprintln(stderr, "reconcile: batch mode (-apps-dir/-destination-root) cannot be mixed with single-app flags")
+		fs.Usage()
+		return exitUsage
+	}
+	if batchRequested {
+		if *appsDir == "" || *destRoot == "" {
+			fmt.Fprintln(stderr, "reconcile: -apps-dir and -destination-root are both required for batch mode")
+			fs.Usage()
+			return exitUsage
+		}
+		if *allowedRoot != "" {
+			fmt.Fprintln(stderr, "reconcile: -allowed-root is single-app mode only; batch mode enforces -destination-root")
+			fs.Usage()
+			return exitUsage
+		}
+		return runBatch(ctx, stdout, stderr, getenv, *appsDir, *destRoot, *lockDir, *maintenancePause, *settleTimeout)
 	}
 	if *appName == "" || *destPath == "" || *composeSrc == "" {
 		fmt.Fprintln(stderr, "reconcile: -app, -path, and -compose are required")
@@ -227,6 +273,141 @@ func actionDetail(a reconcile.Action) string {
 		}
 		return a.App
 	}
+}
+
+// runBatch executes one batch invocation: discover every managed app offline,
+// validate the invocation, honor a maintenance pause, take the runner-local
+// exclusion locks, then reconcile every discovered app through one shared
+// client and one paged inventory scan, and print one aggregate outcome.
+func runBatch(ctx context.Context, stdout, stderr io.Writer, getenv func(string) string, appsDir, destRoot, lockDir string, maintenancePause bool, settleTimeout time.Duration) int {
+	baseURL := getenv("TRUENAS_URL")
+	username := getenv("TRUENAS_USERNAME")
+	apiKey := getenv("TRUENAS_API_KEY")
+	transferKey := getenv("TRUENAS_TRANSFER_API_KEY")
+	if baseURL == "" || username == "" || apiKey == "" {
+		fmt.Fprintln(stderr, "reconcile: TRUENAS_URL, TRUENAS_USERNAME, and TRUENAS_API_KEY must be set in the environment")
+		return exitUsage
+	}
+	// Discovery is fully offline and fail-safe: unsafe or incomplete batch
+	// input aborts before any TrueNAS call, and per-app input problems reject
+	// only that app while the rest of the scan continues.
+	disc, err := batch.Discover(appsDir, destRoot)
+	if err != nil {
+		fmt.Fprintf(stderr, "reconcile: %s\n", err)
+		return exitUsage
+	}
+	for _, rej := range disc.Rejected {
+		fmt.Fprintf(stderr, "reconcile: rejected: app %q: %s\n", rej.Name, rej.Err)
+	}
+	// A maintenance pause is an explicit operator hold: the pass reads no app
+	// state and changes nothing, and reports the pause as a success distinct
+	// from convergence. Rejected apps are input failures and are reported
+	// instead of being masked by the pause exit.
+	if maintenancePause {
+		if len(disc.Rejected) > 0 {
+			fmt.Fprintf(stderr, "reconcile: batch paused, but %d discovered app(s) were rejected as invalid input\n", len(disc.Rejected))
+			return exitFailed
+		}
+		fmt.Fprintf(stdout, "paused: batch of %d discovered apps is under a maintenance pause; no files were written and no app state was changed\n", len(disc.Targets))
+		return exitOK
+	}
+	// Cross-process exclusion is a caller precondition of the library. When a
+	// lock directory is configured, take the runner-local flock(2) locks for
+	// every discovered target here, in one globally sorted order shared by
+	// every invocation on the runner, before any TrueNAS call.
+	releaseLocks, err := acquireBatchLocks(ctx, lockDir, targetsOf(disc))
+	if err != nil {
+		if ctx.Err() != nil {
+			fmt.Fprintf(stderr, "reconcile: batch cancelled: %s\n", ctx.Err())
+			return exitFailed
+		}
+		fmt.Fprintf(stderr, "reconcile: %s\n", err)
+		return exitUsage
+	}
+	defer releaseLocks()
+	client, err := truenas.New(truenas.Config{
+		BaseURL:    baseURL,
+		APIVersion: getenv("TRUENAS_API_VERSION"),
+		App:        truenas.Identity{Username: username, APIKey: apiKey},
+		Transfer:   truenas.Identity{Username: getenv("TRUENAS_TRANSFER_USERNAME"), APIKey: transferKey},
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "reconcile: %s\n", redact(err.Error(), apiKey, transferKey))
+		return exitUsage
+	}
+	defer client.Close()
+
+	recOpts := reconcile.Options{
+		AllowedRoot:   destRoot,
+		SettleTimeout: settleTimeout,
+	}
+	res, runErr := batch.Run(ctx, client, disc, recOpts, batch.Options{})
+	printBatchOutcome(stdout, stderr, res, apiKey, transferKey)
+	if runErr != nil {
+		if ctx.Err() != nil {
+			fmt.Fprintf(stderr, "reconcile: batch cancelled: %s\n", ctx.Err())
+			return exitFailed
+		}
+		fmt.Fprintf(stderr, "reconcile: batch failed: %s\n", redact(strings.TrimSpace(runErr.Error()), apiKey, transferKey))
+		return exitFailed
+	}
+	if ctx.Err() != nil {
+		fmt.Fprintf(stderr, "reconcile: batch cancelled: %s\n", ctx.Err())
+		return exitFailed
+	}
+	if res.Outstanding() {
+		return exitFailed
+	}
+	return exitOK
+}
+
+// targetsOf extracts the reconcile targets from a discovery result.
+func targetsOf(disc batch.Discovery) []reconcile.Target {
+	targets := make([]reconcile.Target, 0, len(disc.Targets))
+	for _, dt := range disc.Targets {
+		targets = append(targets, dt.Target)
+	}
+	return targets
+}
+
+// printBatchOutcome prints the batch log: one line per app that was applied,
+// deferred, failed, rejected, or never attempted, and one final summary line
+// with the counts and elapsed time. Unchanged detail stays out of the log and
+// is counted in the summary, so a steady-state batch of 60 apps stays quiet.
+// File content and credentials never appear in any line.
+func printBatchOutcome(stdout, stderr io.Writer, res batch.Result, secrets ...string) {
+	counts := res.Counts()
+	for _, o := range res.Outcomes {
+		switch o.Status {
+		case batch.StatusApplied:
+			for _, a := range o.Actions {
+				fmt.Fprintf(stdout, "applied: app %q: %s %s\n", o.App, a.Kind, actionDetail(a))
+			}
+			fmt.Fprintf(stdout, "converged: app %q reconciled, final state %s\n", o.App, o.FinalState)
+			if o.RuntimeCheckSkipped != "" {
+				fmt.Fprintf(stdout, "note: app %q runtime container verification was skipped: %s\n", o.App, o.RuntimeCheckSkipped)
+			}
+		case batch.StatusDeferred:
+			fmt.Fprintf(stderr, "deferred: app %q: %s\n", o.App, redact(strings.TrimSpace(o.Err.Error()), secrets...))
+		case batch.StatusFailed:
+			fmt.Fprintf(stderr, "failed: app %q: %s\n", o.App, redact(strings.TrimSpace(o.Err.Error()), secrets...))
+		case batch.StatusRejected:
+			fmt.Fprintf(stderr, "rejected: app %q: %s\n", o.App, o.Err)
+		case batch.StatusUnattempted:
+			if o.Err != nil {
+				fmt.Fprintf(stderr, "not attempted: app %q: %s\n", o.App, redact(strings.TrimSpace(o.Err.Error()), secrets...))
+			} else {
+				fmt.Fprintf(stderr, "not attempted: app %q: the run stopped before this app\n", o.App)
+			}
+		case batch.StatusConverged:
+			// Unchanged detail stays at debug level: converged apps are
+			// counted in the summary, never logged individually.
+		}
+	}
+	fmt.Fprintf(stdout, "batch: %d apps in %s: %d converged, %d applied, %d deferred, %d rejected, %d failed, %d not attempted\n",
+		len(res.Outcomes), res.Elapsed.Round(10*time.Millisecond),
+		counts[batch.StatusConverged], counts[batch.StatusApplied], counts[batch.StatusDeferred],
+		counts[batch.StatusRejected], counts[batch.StatusFailed], counts[batch.StatusUnattempted])
 }
 
 // readManagedFiles reads each DEST=SOURCE declaration into a managed file.
