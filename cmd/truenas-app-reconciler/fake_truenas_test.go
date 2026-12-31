@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,9 @@ type fakeMiddleware struct {
 
 	nextJob        int
 	redeployJobErr string // when set, app.redeploy jobs fail with this message
+	// dockerStatus is the state reported by docker.status; empty uses
+	// RUNNING.
+	dockerStatus string
 	// redeployContainers, when non-nil, replaces an app's containers on a
 	// successful app.redeploy, modeling compose up recreating them.
 	redeployContainers []any
@@ -41,8 +45,9 @@ type fakeMiddleware struct {
 }
 
 type fakeApp struct {
-	state  string
-	config map[string]any
+	state     string
+	config    map[string]any
+	customApp bool
 	// containers models the live containers reported through
 	// active_workloads; nil reports an empty container list.
 	containers []any
@@ -70,11 +75,25 @@ func newFakeMiddleware(t *testing.T) *fakeMiddleware {
 	return f
 }
 
-// setApp installs an app row with the given state and stored config.
+// setApp installs a custom app row with the given state and stored config.
 func (f *fakeMiddleware) setApp(name, state string, config map[string]any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.apps[name] = fakeApp{state: state, config: config}
+	f.apps[name] = fakeApp{state: state, config: config, customApp: true}
+}
+
+// setCatalogApp installs a catalog (non-custom) app row.
+func (f *fakeMiddleware) setCatalogApp(name, state string, config map[string]any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.apps[name] = fakeApp{state: state, config: config, customApp: false}
+}
+
+// setDockerStatus sets the state reported by docker.status.
+func (f *fakeMiddleware) setDockerStatus(state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dockerStatus = state
 }
 
 // setFile seeds dataset file content.
@@ -231,24 +250,71 @@ func (f *fakeMiddleware) dispatch(req *rpcRequest) *rpcResponse {
 			return ok([]any{})
 		}
 		name := paramNameFilter(params[0])
+		retrieveConfig := false
+		limit, offset := 0, 0
+		if len(params) > 1 {
+			var opts struct {
+				Extra struct {
+					RetrieveConfig bool `json:"retrieve_config"`
+				} `json:"extra"`
+				Limit  int `json:"limit"`
+				Offset int `json:"offset"`
+			}
+			if err := json.Unmarshal(params[1], &opts); err == nil {
+				retrieveConfig = opts.Extra.RetrieveConfig
+				limit, offset = opts.Limit, opts.Offset
+			}
+		}
 		f.mu.Lock()
-		app, found := f.apps[name]
+		names := make([]string, 0, len(f.apps))
+		for appName := range f.apps {
+			names = append(names, appName)
+		}
+		sort.Strings(names)
+		var rows []map[string]any
+		for _, appName := range names {
+			app := f.apps[appName]
+			if name != "" && appName != name {
+				continue
+			}
+			details := app.containers
+			if details == nil {
+				details = []any{}
+			}
+			row := map[string]any{
+				"name":       appName,
+				"state":      app.state,
+				"custom_app": app.customApp,
+				"active_workloads": map[string]any{
+					"containers":        len(details),
+					"container_details": details,
+				},
+			}
+			if retrieveConfig {
+				row["config"] = app.config
+			}
+			rows = append(rows, row)
+		}
 		f.mu.Unlock()
-		if !found {
-			return ok([]any{})
+		if offset > len(rows) {
+			offset = len(rows)
 		}
-		details := app.containers
-		if details == nil {
-			details = []any{}
+		rows = rows[offset:]
+		if limit > 0 && limit < len(rows) {
+			rows = rows[:limit]
 		}
-		return ok([]any{map[string]any{
-			"name":  name,
-			"state": app.state,
-			"active_workloads": map[string]any{
-				"containers":        len(details),
-				"container_details": details,
-			},
-		}})
+		if rows == nil {
+			rows = []map[string]any{}
+		}
+		return ok(rows)
+	case "docker.status":
+		f.mu.Lock()
+		state := f.dockerStatus
+		f.mu.Unlock()
+		if state == "" {
+			state = "RUNNING"
+		}
+		return ok(map[string]any{"status": state, "description": "ok"})
 	case "app.config":
 		var params []string
 		if err := json.Unmarshal(req.Params, &params); err != nil || len(params) == 0 {
@@ -427,6 +493,7 @@ func (f *fakeMiddleware) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.setFile(path, content)
+	f.record("filesystem.put")
 	jobID := f.addJob("SUCCESS", "")
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"job_id": jobID})

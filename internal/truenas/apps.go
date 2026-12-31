@@ -279,3 +279,82 @@ func (c *Client) StopApp(ctx context.Context, appName string) (JobHandle, error)
 	}
 	return decodeJobHandle(raw, jobOwnerApp)
 }
+
+// inventorySelect narrows the app.query projection for the batch inventory.
+// It adds the native custom_app flag, which separates custom (managed) apps
+// from catalog apps, and the config field carrying each app's registration
+// configuration, retrieved through the supported query-options.extra.retrieve_config
+// option (source-verified against TS-25.10.10; see docs/contract.md).
+var inventorySelect = []string{"name", "state", "active_workloads", "custom_app", "config"}
+
+// InventoryEntry is one app entry of the batch inventory: the app entry
+// fields plus the native custom_app flag and the registration configuration
+// retrieved via extra.retrieve_config. For custom apps the config is the
+// stored Compose document verbatim, with any include at the top level, the
+// same shape app.config returns. For catalog apps it is the catalog's
+// current configuration. Config is nil when the middleware returned no
+// config for the entry.
+type InventoryEntry struct {
+	Name      string         `json:"name"`
+	State     AppEntryState  `json:"state"`
+	Workloads AppWorkloads   `json:"active_workloads"`
+	CustomApp bool           `json:"custom_app"`
+	Config    map[string]any `json:"config,omitempty"`
+}
+
+// Inventory returns the full app inventory in bounded pages, like Apps, and
+// additionally retrieves each app's registration configuration via the
+// supported query-options.extra.retrieve_config option, so a batch caller
+// can index managed names, states, custom-app status, workloads, and
+// registration config in one paged scan instead of one app.config call per
+// app.
+//
+// The inventory is only meaningful when the Docker service is RUNNING: the
+// middleware's app.query returns an empty list when its Docker state
+// validation fails (source-verified against TS-25.10.10), so an empty or
+// short inventory from an unhealthy Docker service must never be read as
+// missing apps. Callers check DockerStatus first and abort on an
+// unreliable inventory or authentication failure rather than infer absence.
+func (c *Client) Inventory(ctx context.Context) ([]InventoryEntry, error) {
+	var out []InventoryEntry
+	for offset := 0; ; offset += appPageSize {
+		options := map[string]any{
+			"limit":  appPageSize,
+			"offset": offset,
+			"select": inventorySelect,
+			"extra":  map[string]any{"retrieve_config": true},
+		}
+		raw, err := c.app.call(ctx, "app.query", []any{[]any{}, options})
+		if err != nil {
+			return nil, err
+		}
+		var page []InventoryEntry
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return nil, fmt.Errorf("truenas: app.query inventory: unexpected result shape: %w", err)
+		}
+		out = append(out, page...)
+		if len(page) < appPageSize {
+			return out, nil
+		}
+	}
+}
+
+// DockerStatus reports the Docker service state via docker.status, which
+// returns {status, description} (see docs/contract.md). Batch callers
+// require the RUNNING state before inferring that an app is missing from
+// an inventory, because app.query answers an empty list when the
+// middleware's Docker state validation fails. An error or any non-RUNNING
+// state makes the inventory unreliable for absence inference.
+func (c *Client) DockerStatus(ctx context.Context) (string, error) {
+	raw, err := c.app.call(ctx, "docker.status", []any{})
+	if err != nil {
+		return "", err
+	}
+	var st struct {
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return "", fmt.Errorf("truenas: docker.status: unexpected result shape: %w", err)
+	}
+	return st.Status, nil
+}

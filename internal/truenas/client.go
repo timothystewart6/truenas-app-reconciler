@@ -101,6 +101,11 @@ type session struct {
 	nextID  atomic.Int64
 	pending map[int64]chan callOutcome
 
+	// loginMu serializes lazy handshakes so concurrent first calls wait for
+	// the in-flight auth.login_ex instead of issuing duplicate logins on the
+	// same connection.
+	loginMu sync.Mutex
+
 	// readLimit bounds a single inbound WebSocket message. coder/websocket
 	// defaults to 32768 bytes, below the 64 KiB authenticated server bound,
 	// which could drop a large app.query response mid-message.
@@ -328,6 +333,21 @@ func (s *session) login(ctx context.Context, conn *websocket.Conn) error {
 	if s.logged {
 		s.mu.Unlock()
 		return nil
+	}
+	s.mu.Unlock()
+
+	// Serialize the handshake: concurrent callers block here until the first
+	// login finishes, then reuse the authenticated connection.
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	s.mu.Lock()
+	if s.logged {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return errSessionClosed
 	}
 	s.mu.Unlock()
 

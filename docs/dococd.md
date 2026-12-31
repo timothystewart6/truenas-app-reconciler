@@ -181,3 +181,114 @@ The marker never carries secret values or hashes of secret contents, and the
 delivery process owns keeping that ordering. See the delivery protocol in the
 [architecture](architecture.md) and the marker contract in the
 [entrypoint](entrypoint.md).
+
+## Batch mapping (one reconciler per TrueNAS machine)
+
+A machine with many apps keeps one app per standard Compose file in its own
+directory, so Renovate or Dependabot still finds every image and there is no
+second inventory to maintain. The directory name is the TrueNAS app name.
+
+```
+myapp-gitops/
+├── docker/
+│   └── .doco-cd.andromeda.yaml  # Doco CD deployment configuration
+└── truenas/
+    ├── compose.yaml             # the batch mapping Doco CD deploys
+    └── apps/
+        ├── peanut/compose.yaml  # one app, one standard Compose file
+        └── plex/compose.yaml
+```
+
+Doco CD checks out one revision of the GitOps repo. Compose sends
+`truenas/apps/` as the build context to the remote Docker builder, and
+BuildKit adds the selected files to the published reconciler image with
+`COPY --parents`. Doco CD runs that local image once; the process reads
+`/desired`, talks to the TrueNAS API, writes one log stream, and exits. Keep
+secrets and `.env` files out of the build context, inject credentials at
+runtime, and let the runner write no local files. This mapping targets Doco
+CD v0.143.0 behavior (remote build support); the single-app mapping above
+targets v0.139.0.
+
+```yaml
+# truenas/compose.yaml
+services:
+  reconciler:
+    build:
+      context: ./apps
+      dockerfile_inline: |
+        # syntax=docker/dockerfile:1.20
+        FROM ghcr.io/timothystewart6/truenas-app-reconciler:<batch-version>
+        COPY --parents ./*/compose.yaml /desired/
+    command: ["-apps-dir=/desired", "-destination-root=/mnt/apps"]
+    restart: "no"
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    labels:
+      cd.doco.deployment.one_shot: "true"
+    environment:
+      TRUENAS_URL: ${TRUENAS_URL}
+      TRUENAS_USERNAME: ${TRUENAS_USERNAME}
+      # App identity: APPS_READ, APPS_WRITE, and DOCKER_READ. The batch
+      # inventory guard calls docker.status on this identity before any
+      # inventory read, so a key without DOCKER_READ aborts the batch.
+      TRUENAS_API_KEY: ${TRUENAS_API_KEY}
+      TRUENAS_TRANSFER_USERNAME: ${TRUENAS_TRANSFER_USERNAME}
+      TRUENAS_TRANSFER_API_KEY: ${TRUENAS_TRANSFER_API_KEY}
+```
+
+One poll entry triggers both changes and drift:
+
+```yaml
+# One entry in Doco-CD's poll configuration
+- url: https://gitlab.example.com/team/home-ops.git
+  reference: main
+  target: andromeda
+  interval: 15m
+```
+
+```yaml
+# docker/.doco-cd.andromeda.yaml with DEPLOY_CONFIG_BASE_DIR=docker
+name: truenas-andromeda-reconciler
+context: remote-runner
+working_dir: truenas
+compose_files: [compose.yaml]
+auto_discovery: false
+force_recreate: true
+prune_images: true
+reconciliation: false
+timeout: 20m
+environment:
+  TRUENAS_URL: https://nas.example.com
+  TRUENAS_USERNAME: apps
+  TRUENAS_TRANSFER_USERNAME: transfer
+external_secrets:
+  TRUENAS_API_KEY: op://Example/apps/credential
+  TRUENAS_TRANSFER_API_KEY: op://Example/transfer/credential
+```
+
+Behavior and limits:
+
+- A merge takes effect on the next poll. An unchanged poll still checks drift.
+  `force_recreate` applies to the launcher; omit `cd.doco.job.*` labels
+  because scheduled services stay idle at deployment.
+- Doco CD waits for the one-shot exit code. Its stack lock covers normal runs
+  in one controller. Keep one deployment and one writer per machine, don't
+  overlap with legacy writers, and treat a timeout as an unknown outcome: the
+  durable pending claim makes the next invocation recover safely.
+- Use stock Doco CD and the existing builder. No Git client, archive
+  download, Git credentials, Docker socket, SSH, shared mounts, new pipeline,
+  or derived image push. Doco CD can prune replaced images after success; the
+  current image and exited container can remain. Never delete `/desired` on
+  exit or run a host-wide prune. BuildKit handles cache separately.
+- Leave `DOCKER_HOST` unset and use a named context. If the Docker config is
+  read-only, give Doco CD writable Buildx state such as
+  `BUILDX_CONFIG=/tmp/buildx`. Keep credentials read-only.
+- Use a candidate image tag for tests and pin the release digest for
+  deployment. Published tags are never re-published by convention.
+
+Rollback to single-app mode is a deployment-definition change: the same image
+accepts `-app`/`-path`/`-compose`, so replace the batch service with one
+declared app following the mapping above, with one active writer and no
+scheduled overlap.

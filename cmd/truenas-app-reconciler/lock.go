@@ -116,3 +116,45 @@ func lockFileNames(target reconcile.Target) []string {
 	}
 	return names
 }
+
+// acquireBatchLocks takes the runner-local cross-process exclusion locks for
+// every discovered target of one batch invocation: one lock file per app name
+// and per destination path across all targets, in one globally sorted,
+// de-duplicated order that every invocation on the runner derives from the
+// same sorted discovery, so two batch invocations can never deadlock on
+// overlapping lock sets. Each lock is an advisory flock(2) LOCK_EX held on
+// one file in dir for the whole run, and the kernel releases it when the
+// process exits or dies.
+func acquireBatchLocks(ctx context.Context, dir string, targets []reconcile.Target) (func(), error) {
+	release := func() {}
+	if dir == "" {
+		return release, nil
+	}
+	seen := map[string]bool{}
+	var names []string
+	for _, target := range targets {
+		for _, name := range lockFileNames(target) {
+			if !seen[name] {
+				seen[name] = true
+				names = append(names, name)
+			}
+		}
+	}
+	sort.Strings(names)
+	var held []*os.File
+	releaseAll := func() {
+		for i := len(held) - 1; i >= 0; i-- {
+			held[i].Close()
+		}
+		held = nil
+	}
+	for _, name := range names {
+		f, err := lockFile(ctx, dir, name)
+		if err != nil {
+			releaseAll()
+			return func() {}, err
+		}
+		held = append(held, f)
+	}
+	return releaseAll, nil
+}

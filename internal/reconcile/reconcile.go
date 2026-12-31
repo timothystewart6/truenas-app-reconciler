@@ -84,6 +84,13 @@ type Result struct {
 	RuntimeCheckSkipped string
 }
 
+// ErrDeferred identifies an apply the reconciler deliberately did not
+// complete because the app is intentionally stopped: the apply is deferred
+// until the app is started and a later pass redeploys it. Errors returned by
+// a deferred pass wrap it, so a batch caller can report a deferral distinctly
+// from a failure without parsing messages.
+var ErrDeferred = errors.New("reconcile: deferred")
+
 // stateFileSuffix is appended to the destination path to form the sidecar
 // apply-state file. The reconciler owns the sidecar; operators manage only the
 // Compose file itself. The suffix is reserved: no destination path may end in
@@ -537,7 +544,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	// Steady-state converged targets remain no-ops.
 	needRedeploy := needWrite || externalChanged || uncertain || stale || runtimeRepair
 	if needRedeploy && settled == truenas.AppStateStopped {
-		return res, fmt.Errorf("reconcile: app %q is operator-stopped; the pending apply is deferred until the app is started and a later pass redeploys it", target.AppName)
+		return res, fmt.Errorf("%w: app %q is operator-stopped; the pending apply is deferred until the app is started and a later pass redeploys it", ErrDeferred, target.AppName)
 	}
 	if needRedeploy {
 		finalApp, err := r.redeployAndVerify(ctx, target)
@@ -910,6 +917,17 @@ func (r *Reconciler) owned(ctx context.Context, target Target) (bool, error) {
 		return false, fmt.Errorf("reconcile: read app config %q: %w", target.AppName, err)
 	}
 	return configReferencesPath(cfg, target.Path), nil
+}
+
+// StoredConfigReferencesPath reports whether a stored Compose configuration
+// references the given destination path through its top-level Compose include
+// list. It is the same bounded ownership check Reconcile runs through
+// app.config, exposed so a batch caller can make the ownership decision from
+// an inventory entry's retrieved registration config before issuing per-app
+// work. The authoritative check still runs on every pass against app.config,
+// so a stale inventory can only refuse work, never take one over.
+func StoredConfigReferencesPath(cfg map[string]any, dest string) bool {
+	return configReferencesPath(cfg, dest)
 }
 
 // configReferencesPath reports whether a stored Compose document references

@@ -59,6 +59,12 @@ type mockServer struct {
 	// records the offset option seen on each app.query call.
 	appRows         []map[string]any
 	appQueryOffsets []int
+	// appQueryOptions records the query options of each app.query call, so
+	// tests can assert the select projection and extra.retrieve_config.
+	appQueryOptions []map[string]any
+	// dockerStatusState is the state reported by docker.status; empty uses
+	// RUNNING.
+	dockerStatusState string
 
 	fixtures map[string]json.RawMessage
 }
@@ -126,6 +132,20 @@ func (m *mockServer) jobWaitCalls() int {
 	n := 0
 	for _, c := range m.calls {
 		if c.method == "core.job_wait" {
+			n++
+		}
+	}
+	return n
+}
+
+// countMethod reports how many calls of one method the server saw,
+// across every identity.
+func (m *mockServer) countMethod(method string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, c := range m.calls {
+		if c.method == method {
 			n++
 		}
 	}
@@ -219,6 +239,14 @@ func (m *mockServer) dispatch(req *rpcRequest) (*rpcResponse, bool) {
 		return success(req.ID, json.RawMessage(`"pong"`)), true
 	case "app.query":
 		return success(req.ID, m.appsResult(req)), true
+	case "docker.status":
+		m.mu.Lock()
+		state := m.dockerStatusState
+		m.mu.Unlock()
+		if state == "" {
+			state = "RUNNING"
+		}
+		return success(req.ID, json.RawMessage(fmt.Sprintf(`{"status":%q,"description":"ok"}`, state))), true
 	case "app.container_ids":
 		return success(req.ID, m.fixtures["container_ids.json"]), true
 	case "app.create", "app.update", "app.redeploy", "app.start", "app.stop":
@@ -316,6 +344,7 @@ func (m *mockServer) appsResult(req *rpcRequest) json.RawMessage {
 	var limit, offset int
 	if len(params) > 1 {
 		if opts, ok := params[1].(map[string]any); ok {
+			m.appQueryOptions = append(m.appQueryOptions, opts)
 			if v, ok := opts["offset"].(float64); ok {
 				offset = int(v)
 			}
@@ -342,6 +371,21 @@ func (m *mockServer) appQueryOffsetsSeen() []int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]int(nil), m.appQueryOffsets...)
+}
+
+// appQueryOptionsSeen returns the query options of each app.query call, in
+// order.
+func (m *mockServer) appQueryOptionsSeen() []map[string]any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]map[string]any(nil), m.appQueryOptions...)
+}
+
+// setDockerStatus sets the state reported by docker.status.
+func (m *mockServer) setDockerStatus(state string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.dockerStatusState = state
 }
 
 // setApps installs count synthetic app entries named reconciler-app-N, for
