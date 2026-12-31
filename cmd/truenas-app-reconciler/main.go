@@ -296,15 +296,17 @@ func runBatch(ctx context.Context, stdout, stderr io.Writer, getenv func(string)
 		fmt.Fprintf(stderr, "reconcile: %s\n", err)
 		return exitUsage
 	}
-	for _, rej := range disc.Rejected {
-		fmt.Fprintf(stderr, "reconcile: rejected: app %q: %s\n", rej.Name, rej.Err)
-	}
 	// A maintenance pause is an explicit operator hold: the pass reads no app
 	// state and changes nothing, and reports the pause as a success distinct
 	// from convergence. Rejected apps are input failures and are reported
 	// instead of being masked by the pause exit.
 	if maintenancePause {
 		if len(disc.Rejected) > 0 {
+			// A paused run never reaches the outcome printer, so rejected
+			// apps are reported once, here.
+			for _, rej := range disc.Rejected {
+				fmt.Fprintf(stderr, "reconcile: rejected: app %q: %s\n", rej.Name, rej.Err)
+			}
 			fmt.Fprintf(stderr, "reconcile: batch paused, but %d discovered app(s) were rejected as invalid input\n", len(disc.Rejected))
 			return exitFailed
 		}
@@ -401,7 +403,13 @@ func printBatchOutcome(stdout, stderr io.Writer, res batch.Result, secrets ...st
 			}
 		case batch.StatusConverged:
 			// Unchanged detail stays at debug level: converged apps are
-			// counted in the summary, never logged individually.
+			// counted in the summary and never logged individually, but a
+			// skipped runtime check is always disclosed, exactly as in
+			// single-app mode, so a converged outcome can never imply a
+			// detailed runtime verification that did not happen.
+			if o.RuntimeCheckSkipped != "" {
+				fmt.Fprintf(stdout, "note: app %q runtime container verification was skipped: %s\n", o.App, o.RuntimeCheckSkipped)
+			}
 		}
 	}
 	fmt.Fprintf(stdout, "batch: %d apps in %s: %d converged, %d applied, %d deferred, %d rejected, %d failed, %d not attempted\n",

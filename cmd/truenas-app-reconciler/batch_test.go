@@ -127,6 +127,15 @@ func TestRunBatchMalformedAppRejectedOthersSucceed(t *testing.T) {
 	if !strings.Contains(stderr.String(), "broken") {
 		t.Errorf("stderr = %q, want the rejected app reported", stderr.String())
 	}
+	rejectionLines := 0
+	for _, line := range strings.Split(stderr.String(), "\n") {
+		if strings.Contains(line, "broken") {
+			rejectionLines++
+		}
+	}
+	if rejectionLines != 1 {
+		t.Errorf("rejected app reported on %d lines, want exactly 1; stderr: %q", rejectionLines, stderr.String())
+	}
 	if len(f.callsFor("app.create")) != 1 {
 		t.Errorf("app.create calls = %d, want 1 (only plex); log: %v", len(f.callsFor("app.create")), f.callLog())
 	}
@@ -324,5 +333,31 @@ func TestRunBatchSixtyAppsPagedInventorySharedClient(t *testing.T) {
 	}
 	if n := len(f.callsFor("filesystem.put")); n != putsAfterFirstRun {
 		t.Errorf("second run wrote %d new files (total %d, want %d)", n-putsAfterFirstRun, n, putsAfterFirstRun)
+	}
+}
+
+func TestRunBatchConvergedAppDisclosesSkippedRuntimeCheck(t *testing.T) {
+	f := newFakeMiddleware(t)
+	// A healthy app whose detailed runtime coverage was skipped (it reports
+	// no containers, so the check refuses to judge) converges with the skip
+	// disclosed, exactly as in single-app mode, so a converged batch can
+	// never imply a detailed runtime verification that did not happen.
+	compose := "services:\n  plex:\n    image: plex:1.0.0\n"
+	f.setApp("plex", "RUNNING", map[string]any{
+		"include":  []any{batchDest("plex")},
+		"services": map[string]any{},
+	})
+	f.setFile(batchDest("plex"), []byte(compose))
+	appsDir := batchAppsDir(t, map[string]string{"plex": compose})
+	var stdout, stderr strings.Builder
+	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "runtime container verification was skipped") {
+		t.Errorf("stdout = %q, want the skip disclosed on a converged batch run", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "1 converged") {
+		t.Errorf("stdout = %q, want a converged count", stdout.String())
 	}
 }
