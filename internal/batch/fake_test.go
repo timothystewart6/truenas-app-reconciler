@@ -59,6 +59,14 @@ type fakeBatchClient struct {
 	// blockWrites, when present for a destination path, blocks that write
 	// dispatch until the channel is closed or the context is done.
 	blockWrites map[string]chan struct{}
+	// blockCreates, when present for an app name, blocks that app's create
+	// dispatch until the channel is closed or the context is done, so a test
+	// can interrupt a run after the app's files are uploaded but before the
+	// registration completes.
+	blockCreates map[string]chan struct{}
+	// createArrived, when non-nil, is signaled when a blocked create dispatch
+	// starts.
+	createArrived chan struct{}
 }
 
 type fakeBatchApp struct {
@@ -76,6 +84,7 @@ func newFakeBatchClient() *fakeBatchClient {
 		dispatchErrs: map[string]error{},
 		queryErrs:    map[string]error{},
 		blockWrites:  map[string]chan struct{}{},
+		blockCreates: map[string]chan struct{}{},
 	}
 }
 
@@ -98,6 +107,14 @@ func (f *fakeBatchClient) getFile(path string) ([]byte, bool) {
 	defer f.mu.Unlock()
 	content, ok := f.files[path]
 	return content, ok
+}
+
+// hasApp reports whether an app is registered.
+func (f *fakeBatchClient) hasApp(name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.apps[name]
+	return ok
 }
 
 // callLog returns a copy of the recorded method calls.
@@ -265,6 +282,19 @@ func (f *fakeBatchClient) WriteFile(ctx context.Context, path string, r io.Reade
 func (f *fakeBatchClient) CreateApp(ctx context.Context, req truenas.CreateAppRequest) (truenas.JobHandle, error) {
 	f.enter("app.create "+req.Name, true)
 	defer f.leave(true)
+	if ch, ok := f.blockCreates[req.Name]; ok {
+		if f.createArrived != nil {
+			select {
+			case f.createArrived <- struct{}{}:
+			default:
+			}
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return truenas.JobHandle{}, ctx.Err()
+		}
+	}
 	if f.mutationDelay > 0 {
 		time.Sleep(f.mutationDelay)
 	}

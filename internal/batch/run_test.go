@@ -1,7 +1,9 @@
 package batch
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -409,5 +411,147 @@ func TestRunRejectedDiscoveryAppsReported(t *testing.T) {
 	}
 	if res.Outcomes[0].App != "broken" || res.Outcomes[0].Status != StatusRejected {
 		t.Errorf("outcomes = %+v, want the rejected app reported", res.Outcomes)
+	}
+}
+
+// statePending reports the pending flag of a destination's durable apply-state
+// record, if any.
+func statePending(t *testing.T, f *fakeBatchClient, dest string) (pending, exists bool) {
+	t.Helper()
+	content, ok := f.getFile(dest + ".reconciler-state")
+	if !ok {
+		return false, false
+	}
+	var st map[string]any
+	if err := json.Unmarshal(content, &st); err != nil {
+		return false, false
+	}
+	p, _ := st["pending"].(bool)
+	return p, true
+}
+
+// waitFor polls cond until it holds or the five-second budget expires.
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("condition not met within 5s")
+}
+
+// TestRunInterruptedAfterComposeUploadRecoversWithoutDuplicateDeploy covers
+// the acceptance scenario that crosses the orchestration and retained-state
+// boundaries: a run interrupted after one app's compose file is uploaded but
+// before its registration completes must leave the exact desired bytes and a
+// staged pending claim behind, report that app as failed while the other
+// converges, and the next run must finish the interrupted app exactly once
+// through the durable claim without touching the converged app.
+func TestRunInterruptedAfterComposeUploadRecoversWithoutDuplicateDeploy(t *testing.T) {
+	f := newFakeBatchClient()
+	// A single reader processes apps in sorted order, so the sibling alpha
+	// fully applies before the last app (zebra) reaches its blocked create
+	// dispatch. Blocking a create holds the batch mutation gate, so a
+	// concurrent sibling would starve; the bounded reader makes the
+	// interruption deterministic.
+	f.blockCreates["zebra"] = make(chan struct{})
+	f.createArrived = make(chan struct{}, 1)
+	disc := discoveryFor("alpha", "zebra")
+	zebraDest := targetFor("zebra").Path
+	alphaDest := targetFor("alpha").Path
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan Result, 1)
+	go func() {
+		res, err := Run(ctx, f, disc, reconcile.Options{}, Options{Readers: 1})
+		if err != nil {
+			t.Errorf("Run: %v", err)
+		}
+		done <- res
+	}()
+	// Wait until alpha has fully applied and zebra's create dispatch is
+	// blocked, so cancellation lands with exactly one app outstanding and
+	// zebra's compose upload already retained.
+	waitFor(t, func() bool {
+		if pending, exists := statePending(t, f, alphaDest); !exists || pending {
+			return false
+		}
+		select {
+		case <-f.createArrived:
+			return true
+		default:
+			return false
+		}
+	})
+	cancel()
+	res := <-done
+
+	// The interrupted app failed and stays outstanding; the converged app is
+	// applied; the interrupted app was never created.
+	counts := res.Counts()
+	if counts[StatusFailed] != 1 || counts[StatusApplied] != 1 {
+		t.Fatalf("counts = %+v, want 1 failed 1 applied", counts)
+	}
+	if f.hasApp("zebra") {
+		t.Error("zebra was registered despite the interrupted run")
+	}
+	// The retained residue is the exact desired bytes plus a pending claim.
+	want := []byte("services:\n  zebra:\n    image: example/zebra:1.0.0\n")
+	if content, ok := f.getFile(zebraDest); !ok || !bytes.Equal(content, want) {
+		t.Errorf("zebra compose = %q (exists=%v), want the exact desired bytes", content, ok)
+	}
+	if pending, exists := statePending(t, f, zebraDest); !exists || !pending {
+		t.Errorf("zebra state pending = %v (exists=%v), want a staged pending claim", pending, exists)
+	}
+
+	// Release the block and retry: the pending claim drives recovery, the
+	// interrupted app is created exactly once, and the converged app is not
+	// mutated.
+	close(f.blockCreates["zebra"])
+	logBefore := f.callLog()
+	res2, err := Run(context.Background(), f, disc, reconcile.Options{}, Options{Readers: 1})
+	if err != nil {
+		t.Fatalf("retry Run: %v", err)
+	}
+	if res2.Outstanding() {
+		t.Errorf("retry outstanding: %+v", res2.Outcomes)
+	}
+	delta := f.callLog()[len(logBefore):]
+	if n := countWith(delta, "app.create zebra"); n != 1 {
+		t.Errorf("retry created zebra %d times, want exactly 1 (no duplicate deployment)", n)
+	}
+	if n := countWith(delta, "app.redeploy zebra"); n != 0 {
+		t.Errorf("retry redeployed zebra %d times, want 0", n)
+	}
+	if pending, exists := statePending(t, f, zebraDest); !exists || pending {
+		t.Errorf("zebra state pending = %v (exists=%v), want an applied record", pending, exists)
+	}
+	for _, c := range delta {
+		if strings.Contains(c, "alpha") &&
+			(strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.create") || strings.HasPrefix(c, "app.redeploy")) {
+			t.Errorf("retry mutated converged app alpha: %s", c)
+		}
+	}
+
+	// A third run after recovery is a verified no-op: nothing is created,
+	// redeployed, or written again, so the interrupted apply cannot be
+	// duplicated by a later invocation.
+	logBefore3 := f.callLog()
+	res3, err := Run(context.Background(), f, disc, reconcile.Options{}, Options{Readers: 1})
+	if err != nil {
+		t.Fatalf("third Run: %v", err)
+	}
+	if res3.Outstanding() {
+		t.Errorf("third run outstanding: %+v", res3.Outcomes)
+	}
+	delta3 := f.callLog()[len(logBefore3):]
+	for _, c := range delta3 {
+		if strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.create") || strings.HasPrefix(c, "app.redeploy") {
+			t.Errorf("third run mutated state: %s", c)
+		}
 	}
 }
