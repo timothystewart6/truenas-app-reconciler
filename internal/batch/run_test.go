@@ -555,3 +555,87 @@ func TestRunInterruptedAfterComposeUploadRecoversWithoutDuplicateDeploy(t *testi
 		}
 	}
 }
+
+// TestRunRepairsRuntimeDriftThroughBatch forces a runtime-only repair through
+// the batch orchestration: after both apps are converged, one app's live
+// containers fall behind the desired replica count. The next run must repair
+// that app through the serialized mutation gate with a RepairRuntimeAction
+// and no file rewrite, leave the converged app untouched, and converge
+// cleanly on the next run without churning the repair.
+func TestRunRepairsRuntimeDriftThroughBatch(t *testing.T) {
+	f := newFakeBatchClient()
+	replicaDesired := []byte("services:\n  web:\n    image: nginx:alpine\n    deploy:\n      replicas: 2\n")
+	disc := Discovery{Targets: []DiscoveredTarget{
+		{Target: targetFor("plex"), Desired: replicaDesired},
+		{Target: targetFor("peanut"), Desired: []byte("services:\n  peanut:\n    image: brandawg93/peanut:6.0.0\n")},
+	}}
+	// First run: both apps are created and converged.
+	if _, err := Run(context.Background(), f, disc, reconcile.Options{}, Options{}); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	// plex falls behind: one running replica against a desired two.
+	f.setContainers("plex", []truenas.ContainerInfo{
+		{ID: "cid-web-0", ServiceName: "web", Image: "nginx:alpine", State: truenas.ContainerStateRunning},
+	})
+	f.redeployContainers = []truenas.ContainerInfo{
+		{ID: "cid-web-0", ServiceName: "web", Image: "nginx:alpine", State: truenas.ContainerStateRunning},
+		{ID: "cid-web-1", ServiceName: "web", Image: "nginx:alpine", State: truenas.ContainerStateRunning},
+	}
+	plexDest := targetFor("plex").Path
+	logBefore := f.callLog()
+	res, err := Run(context.Background(), f, disc, reconcile.Options{}, Options{})
+	if err != nil {
+		t.Fatalf("repair Run: %v", err)
+	}
+	counts := res.Counts()
+	if counts[StatusApplied] != 1 || counts[StatusConverged] != 1 {
+		t.Fatalf("counts = %+v, want 1 applied 1 converged", counts)
+	}
+	for _, o := range res.Outcomes {
+		if o.App != "plex" {
+			continue
+		}
+		if len(o.Actions) != 1 || o.Actions[0].Kind != reconcile.RepairRuntimeAction {
+			t.Errorf("plex actions = %+v, want exactly one repair-runtime action", o.Actions)
+		}
+	}
+	delta := f.callLog()[len(logBefore):]
+	if n := countWith(delta, "app.redeploy plex"); n != 1 {
+		t.Errorf("plex redeploy calls = %d, want 1", n)
+	}
+	composeWrites := 0
+	for _, c := range delta {
+		if c == "filesystem.put "+plexDest {
+			composeWrites++
+		}
+	}
+	if composeWrites != 0 {
+		t.Errorf("repair rewrote plex's compose file: %d writes", composeWrites)
+	}
+	if maxDispatch, _ := f.concurrency(); maxDispatch > 1 {
+		t.Errorf("mutation dispatch concurrency = %d, want 1 (serialized redeploy)", maxDispatch)
+	}
+	for _, c := range delta {
+		if strings.Contains(c, "peanut") &&
+			(strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.create") || strings.HasPrefix(c, "app.redeploy")) {
+			t.Errorf("repair mutated converged app peanut: %s", c)
+		}
+	}
+	// The repaired app converges cleanly: a repeat run must not churn.
+	logBefore = f.callLog()
+	res2, err := Run(context.Background(), f, disc, reconcile.Options{}, Options{})
+	if err != nil {
+		t.Fatalf("repeat Run: %v", err)
+	}
+	if res2.Outstanding() {
+		t.Errorf("repeat run outstanding: %+v", res2.Outcomes)
+	}
+	if counts2 := res2.Counts(); counts2[StatusConverged] != 2 {
+		t.Errorf("repeat counts = %+v, want both apps converged", counts2)
+	}
+	for _, c := range f.callLog()[len(logBefore):] {
+		if strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.create") || strings.HasPrefix(c, "app.redeploy") {
+			t.Errorf("repeat run churned: %s", c)
+		}
+	}
+}

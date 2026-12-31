@@ -67,6 +67,9 @@ type fakeBatchClient struct {
 	// createArrived, when non-nil, is signaled when a blocked create dispatch
 	// starts.
 	createArrived chan struct{}
+	// redeployContainers, when non-nil, replaces an app's live containers on
+	// a successful redeploy, modeling compose up reconciling the runtime.
+	redeployContainers []truenas.ContainerInfo
 }
 
 type fakeBatchApp struct {
@@ -115,6 +118,15 @@ func (f *fakeBatchClient) hasApp(name string) bool {
 	defer f.mu.Unlock()
 	_, ok := f.apps[name]
 	return ok
+}
+
+// setContainers installs the live containers reported for an app.
+func (f *fakeBatchClient) setContainers(name string, containers []truenas.ContainerInfo) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if app, ok := f.apps[name]; ok {
+		app.containers = containers
+	}
 }
 
 // callLog returns a copy of the recorded method calls.
@@ -325,6 +337,9 @@ func (f *fakeBatchClient) RedeployApp(ctx context.Context, appName string) (true
 	f.mu.Lock()
 	if app, ok := f.apps[appName]; ok {
 		app.state = truenas.AppStateRunning
+		if f.redeployContainers != nil {
+			app.containers = f.redeployContainers
+		}
 	}
 	f.mu.Unlock()
 	return truenas.JobHandle{ID: 3}, nil
