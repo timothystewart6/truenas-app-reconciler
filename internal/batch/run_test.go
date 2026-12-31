@@ -269,6 +269,60 @@ func TestRunInventoryErrorAborts(t *testing.T) {
 	}
 }
 
+// TestRunPreflightAbortCountsEveryDiscoveredApp covers the QA finding that a
+// preflight guard abort undercounted the discovered set: valid apps whose
+// work never started received no outcome, so the aggregate counts and the
+// summary excluded them. Every discovered app must be recorded exactly once
+// as unattempted, with the abort reason, alongside the recorded rejections,
+// and no mutation may issue.
+func TestRunPreflightAbortCountsEveryDiscoveredApp(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(*fakeBatchClient)
+		errWant string
+	}{
+		{"docker status error", func(f *fakeBatchClient) { f.dockerErr = errors.New("auth rejected") }, "docker service status"},
+		{"docker not running", func(f *fakeBatchClient) { f.dockerStatus = "FAILED" }, "not RUNNING"},
+		{"inventory failure", func(f *fakeBatchClient) { f.inventoryErr = truenas.ErrUnauthorized }, "app inventory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeBatchClient()
+			tc.prepare(f)
+			disc := Discovery{
+				Targets:  discoveryFor("peanut", "plex").Targets,
+				Rejected: []RejectedApp{{Name: "broken", Err: errors.New("malformed")}},
+			}
+			res, err := Run(context.Background(), f, disc, reconcile.Options{}, Options{})
+			if err == nil || !strings.Contains(err.Error(), tc.errWant) {
+				t.Fatalf("Run error = %v, want %q", err, tc.errWant)
+			}
+			counts := res.Counts()
+			if counts[StatusRejected] != 1 {
+				t.Errorf("counts = %+v, want the 1 rejection preserved", counts)
+			}
+			if counts[StatusUnattempted] != 2 {
+				t.Errorf("counts = %+v, want both valid apps counted unattempted", counts)
+			}
+			if len(res.Outcomes) != 3 {
+				t.Errorf("outcomes = %+v, want every discovered app counted exactly once", res.Outcomes)
+			}
+			if !res.Outstanding() {
+				t.Error("an aborted batch must stay outstanding")
+			}
+			for _, o := range res.Outcomes {
+				if o.Status == StatusUnattempted && (o.Err == nil || !strings.Contains(o.Err.Error(), "aborted before any work")) {
+					t.Errorf("unattempted outcome for %q missing the abort reason", o.App)
+				}
+			}
+			for _, c := range f.callLog() {
+				if strings.HasPrefix(c, "filesystem.put ") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") {
+					t.Errorf("mutation issued despite the abort: %s", c)
+				}
+			}
+		})
+	}
+}
+
 func TestRunCatalogAppRefused(t *testing.T) {
 	f := newFakeBatchClient()
 	f.addApp("plex", truenas.AppStateRunning, false, map[string]any{"services": map[string]any{}})

@@ -260,6 +260,46 @@ func TestRunBatchDockerNotRunningExitFailed(t *testing.T) {
 	}
 }
 
+// TestRunBatchPreflightAbortCountsEveryDiscoveredApp covers the QA finding
+// that a preflight guard abort undercounted the summary: valid apps whose
+// work never started received no outcome, so only the rejected apps appeared
+// in the totals. The summary must account for every discovered app exactly
+// once, the rejection stays reported once, and nothing is mutated.
+func TestRunBatchPreflightAbortCountsEveryDiscoveredApp(t *testing.T) {
+	f := newFakeMiddleware(t)
+	f.setDockerStatus("FAILED")
+	appsDir := batchAppsDir(t, map[string]string{
+		"plex":   "services:\n  plex:\n    image: plexinc/pms-docker:1.43.6.11212-fa660d0cd\n",
+		"broken": "services:\n  web:\n    image: \"unterminated\n",
+	})
+	var stdout, stderr strings.Builder
+	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	if code != exitFailed {
+		t.Fatalf("exit code = %d, want 1 for an unreliable inventory; stderr: %s", code, stderr.String())
+	}
+	summary := ""
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		if strings.HasPrefix(line, "batch: ") {
+			summary = line
+		}
+	}
+	if !strings.Contains(summary, "batch: 2 apps") || !strings.Contains(summary, "1 rejected") || !strings.Contains(summary, "1 not attempted") {
+		t.Errorf("summary = %q, want every discovered app counted: 1 rejected, 1 not attempted", summary)
+	}
+	notAttemptedLines := 0
+	for _, line := range strings.Split(stderr.String(), "\n") {
+		if strings.Contains(line, "not attempted: app \"plex\"") {
+			notAttemptedLines++
+		}
+	}
+	if notAttemptedLines != 1 {
+		t.Errorf("plex reported as not attempted on %d lines, want exactly 1; stderr: %q", notAttemptedLines, stderr.String())
+	}
+	if len(f.callsFor("app.create")) != 0 || len(f.callsFor("filesystem.put")) != 0 {
+		t.Errorf("mutations despite the abort: %v", f.callLog())
+	}
+}
+
 func TestRunBatchCatalogAppRejected(t *testing.T) {
 	f := newFakeMiddleware(t)
 	f.setCatalogApp("plex", "RUNNING", map[string]any{"services": map[string]any{}})

@@ -63,7 +63,7 @@ const (
 	// last good file is untouched.
 	StatusRejected Status = "rejected"
 	// StatusUnattempted was never issued because the run stopped on
-	// cancellation or a machine-wide failure.
+	// a preflight abort, cancellation, or a machine-wide failure.
 	StatusUnattempted Status = "unattempted"
 )
 
@@ -124,7 +124,8 @@ const dockerStateRunning = "RUNNING"
 // whole, before any mutation, when the Docker service is not RUNNING or the
 // inventory or authentication is unreliable, because an empty or short
 // inventory from an unhealthy Docker service must never be read as missing
-// apps.
+// apps. Every discovered app is recorded unattempted on such an abort, so the
+// one aggregate outcome always accounts for the whole discovered set.
 //
 // Each accepted app runs through the ordinary reconcile core with its own
 // fresh observation (missing confirmation, settle, post-mutation refresh, and
@@ -158,17 +159,19 @@ func Run(ctx context.Context, client Client, disc Discovery, recOpts reconcile.O
 	// the middleware's app.query answers an empty list when its Docker state
 	// validation fails, so checking the service state first is what makes a
 	// missing-app inference safe. An unreliable Docker state, an inventory
-	// failure, or an authentication failure aborts before any mutation.
+	// failure, or an authentication failure aborts before any mutation, and
+	// every discovered app is recorded unattempted so the aggregate counts
+	// still represent the whole discovered set.
 	status, err := client.DockerStatus(ctx)
 	if err != nil {
-		return result, fmt.Errorf("batch: docker service status: %w", err)
+		return abortBeforeWork(result, disc.Targets, fmt.Errorf("docker service status: %w", err), start)
 	}
 	if status != dockerStateRunning {
-		return result, fmt.Errorf("batch: docker service state is %q, not RUNNING; the app inventory is unreliable, so the batch aborts before any change instead of inferring missing apps", status)
+		return abortBeforeWork(result, disc.Targets, fmt.Errorf("docker service state is %q, not RUNNING; the app inventory is unreliable, so the batch aborts before any change instead of inferring missing apps", status), start)
 	}
 	inventory, err := client.Inventory(ctx)
 	if err != nil {
-		return result, fmt.Errorf("batch: app inventory: %w", err)
+		return abortBeforeWork(result, disc.Targets, fmt.Errorf("app inventory: %w", err), start)
 	}
 	index := make(map[string]truenas.InventoryEntry, len(inventory))
 	for _, entry := range inventory {
@@ -254,6 +257,25 @@ func Run(ctx context.Context, client Client, disc Discovery, recOpts reconcile.O
 	err = machineErr
 	mu.Unlock()
 	return result, err
+}
+
+// abortBeforeWork handles a preflight guard abort: no work has started and no
+// mutation has been issued. It records one unattempted outcome per discovered
+// app so the aggregate counts and the summary account for every discovered app
+// exactly once, preserves the rejections already recorded, and returns the
+// abort as the run error.
+func abortBeforeWork(result Result, targets []DiscoveredTarget, cause error, start time.Time) (Result, error) {
+	for _, dt := range targets {
+		result.Outcomes = append(result.Outcomes, Outcome{
+			App:    dt.Target.AppName,
+			Path:   dt.Target.Path,
+			Status: StatusUnattempted,
+			Err:    fmt.Errorf("the batch aborted before any work: %w", cause),
+		})
+	}
+	sortOutcomes(result.Outcomes)
+	result.Elapsed = time.Since(start)
+	return result, fmt.Errorf("batch: %w", cause)
 }
 
 // unattemptedOutcome marks an app the run never issued because the run had
