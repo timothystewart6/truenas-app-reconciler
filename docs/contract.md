@@ -78,6 +78,9 @@ enforces FULL_ADMIN.
 The client therefore models two identities:
 
 - `Config.App`: scoped identity with APPS_READ/APPS_WRITE for app operations.
+  Batch mode additionally needs DOCKER_READ on this identity, because the
+  inventory guard calls `docker.status` on the app session; single-app mode
+  never calls it.
 - `Config.Transfer`: FULL_ADMIN identity for file write and readback. When
   empty it falls back to the app identity, which only works if that identity
   is FULL_ADMIN.
@@ -168,6 +171,10 @@ listing needs CATALOG_READ.
   `docker.status` as an inventory guard: only RUNNING makes the inventory
   trustworthy for absence inference, because `app.query` returns an empty
   list when the middleware's Docker state validation fails.
+- `docker.status` declares `roles=[DOCKER_READ]`, and `APPS_READ` does not
+  include `DOCKER_READ` (source-verified against TS-25.10.10 `role.py`), and
+  API keys always enforce authorization. A batch identity without DOCKER_READ
+  is therefore refused at the guard and the batch aborts before any mutation.
 - Source-verified against TS-25.10.10 `plugins/apps/ix_apps/query.py`: the app
   state is derived from the live containers per app query, not stored. Any
   crashed container makes the app CRASHED; any created or starting container
@@ -405,4 +412,6 @@ shutdown ordering does not need to cancel waits.
 3. Transfer sizes at the real middleware size boundary.
 4. Negative least-privilege tests, including whether a scoped account can
    write files through any supported non-FULL_ADMIN path (source review says
-   no).
+   no), and live confirmation that a batch identity without DOCKER_READ is
+   refused at `docker.status`. The fake API does not model authorization
+   roles, so no test exercises this path.

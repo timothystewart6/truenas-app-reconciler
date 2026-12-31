@@ -230,6 +230,9 @@ services:
     environment:
       TRUENAS_URL: ${TRUENAS_URL}
       TRUENAS_USERNAME: ${TRUENAS_USERNAME}
+      # App identity: APPS_READ, APPS_WRITE, and DOCKER_READ. The batch
+      # inventory guard calls docker.status on this identity before any
+      # inventory read, so a key without DOCKER_READ aborts the batch.
       TRUENAS_API_KEY: ${TRUENAS_API_KEY}
       TRUENAS_TRANSFER_USERNAME: ${TRUENAS_TRANSFER_USERNAME}
       TRUENAS_TRANSFER_API_KEY: ${TRUENAS_TRANSFER_API_KEY}

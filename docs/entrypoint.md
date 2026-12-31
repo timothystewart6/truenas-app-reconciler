@@ -64,7 +64,7 @@ Credentials are injected at runtime through the environment and are never accept
 | --- | --- |
 | `TRUENAS_URL` | TrueNAS base URL, for example `https://truenas.example` (required). |
 | `TRUENAS_USERNAME` | Account the app API key belongs to (required). |
-| `TRUENAS_API_KEY` | App identity API key with APPS_READ and APPS_WRITE (required). |
+| `TRUENAS_API_KEY` | App identity API key with APPS_READ and APPS_WRITE (required). Batch mode additionally requires DOCKER_READ on the same identity, because the inventory guard calls `docker.status` before any inventory read; single-app mode never calls it. |
 | `TRUENAS_TRANSFER_API_KEY` | Optional FULL_ADMIN transfer identity key. Defaults to the app key, which only works if that identity is FULL_ADMIN. |
 | `TRUENAS_TRANSFER_USERNAME` | Optional transfer account. Defaults to `TRUENAS_USERNAME`. |
 | `TRUENAS_API_VERSION` | Optional pinned API version, for example `25.10.5`. Defaults to `current`. |

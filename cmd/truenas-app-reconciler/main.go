@@ -87,7 +87,8 @@ rejects only that app, keeps its last good file, and exits 1.
 Connection settings come from the environment, never from flags:
   TRUENAS_URL                  TrueNAS base URL, for example https://truenas.example
   TRUENAS_USERNAME             account the app API key belongs to
-  TRUENAS_API_KEY              app identity API key (APPS_READ, APPS_WRITE)
+  TRUENAS_API_KEY              app identity API key (APPS_READ, APPS_WRITE;
+                               batch mode also requires DOCKER_READ)
   TRUENAS_TRANSFER_API_KEY     optional FULL_ADMIN transfer identity key; defaults to the app key
   TRUENAS_TRANSFER_USERNAME    optional transfer account; defaults to TRUENAS_USERNAME
   TRUENAS_API_VERSION          optional pinned API version, for example 25.10.5
