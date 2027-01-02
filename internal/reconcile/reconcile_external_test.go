@@ -116,7 +116,7 @@ func TestReconcileMultipleManagedFilesPartialDrift(t *testing.T) {
 	if !equalActions(res.Actions, want) {
 		t.Errorf("Actions = %v, want %v", res.Actions, want)
 	}
-	if f.hasCall("WriteFile:" + testEnvPath) {
+	if f.hasCall("WriteFile:"+testEnvPath) || f.hasCall("WriteFileOrdinary:"+testEnvPath) {
 		t.Error("converged managed file was rewritten")
 	}
 	if got := string(f.files[testExtraPath]); got != "EXTRA=new\n" {
@@ -173,7 +173,7 @@ func TestReconcileManagedFilesWithMissingAppWrittenBeforeCreate(t *testing.T) {
 	calls := f.callList()
 	envWriteIdx, createIdx := -1, -1
 	for i, c := range calls {
-		if envWriteIdx < 0 && c == "WriteFile:"+testEnvPath {
+		if envWriteIdx < 0 && c == "WriteFileOrdinary:"+testEnvPath {
 			envWriteIdx = i
 		}
 		if createIdx < 0 && strings.HasPrefix(c, "CreateApp:") {
@@ -245,7 +245,7 @@ func TestReconcileUnacknowledgedExternalRevisionStaysNoOp(t *testing.T) {
 		t.Errorf("Actions = %v, want no-op for an unacknowledged revision", res.Actions)
 	}
 	for _, c := range f.callList() {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("unexpected mutation call %q for an unacknowledged revision", c)
 		}
 	}
@@ -412,7 +412,7 @@ func TestReconcileIncompleteExternalSignalIsNoOp(t *testing.T) {
 		t.Errorf("Actions = %v, want no-op for an incomplete signal", res.Actions)
 	}
 	for _, c := range f.callList() {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("unexpected mutation call %q for an incomplete signal", c)
 		}
 	}
@@ -438,7 +438,7 @@ func TestReconcileNeverTouchesUndeclaredFiles(t *testing.T) {
 	if got := string(f.files[secretPath]); got != "TOKEN=externally-managed\n" {
 		t.Errorf("undeclared file content = %q, want it untouched", got)
 	}
-	if f.hasCall("WriteFile:" + secretPath) {
+	if f.hasCall("WriteFile:"+secretPath) || f.hasCall("WriteFileOrdinary:"+secretPath) {
 		t.Error("undeclared file was written")
 	}
 	stateContent := string(f.files[statePathOf(target)])

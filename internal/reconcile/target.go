@@ -46,6 +46,19 @@ type Target struct {
 	// configuration or secret revisions. The zero value means no external
 	// signal, preserving the single-Compose-file behavior.
 	External ExternalSignal
+
+	// SecretCapable reports that the desired Compose document references
+	// deployment-time variables, so its rendered bytes may carry resolved
+	// secret inputs. The caller derives this from render evidence: the set
+	// of variable names the document referenced. Any reference, resolved or
+	// warned-unset, makes the target secret-capable; a document with no
+	// references renders to its authored bytes and is ordinary. When true,
+	// the Compose destination is protected from the first byte (trusted
+	// parent, verified root ownership, protected mode before and after the
+	// write) and content-converged passes still verify, and tighten, that
+	// protection. When false, the destination is written through the
+	// ordinary path, which never changes a mode.
+	SecretCapable bool
 }
 
 // ManagedFile is one explicitly managed non-secret file the reconciler owns.
@@ -60,6 +73,14 @@ type ManagedFile struct {
 
 	// Content is the desired file content.
 	Content []byte
+
+	// SecretCapable reports whether this file's content may carry secret
+	// bytes, so its write and its converged state must be protected. The
+	// Compose entry of a managed set carries the target's flag. Declared
+	// additional files are contractually non-secret and stay ordinary: the
+	// reconciler manages them verbatim and has no render evidence for
+	// their content.
+	SecretCapable bool
 }
 
 // ExternalSignal is the operator's non-secret signal for externally managed

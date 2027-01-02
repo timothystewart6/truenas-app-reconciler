@@ -289,11 +289,17 @@ func TestReconcileRuntimeRepairTouchesOnlyDeclaredPaths(t *testing.T) {
 		t.Fatalf("Reconcile: %v", err)
 	}
 	for _, call := range f.callList() {
-		if strings.HasPrefix(call, "WriteFile:") {
-			path := strings.TrimPrefix(call, "WriteFile:")
-			if path != testPath && path != statePathOf(testTarget()) {
-				t.Errorf("wrote undeclared path %q", path)
-			}
+		var writePath string
+		switch {
+		case strings.HasPrefix(call, "WriteFileOrdinary:"):
+			writePath = strings.TrimPrefix(call, "WriteFileOrdinary:")
+		case strings.HasPrefix(call, "WriteFile:"):
+			writePath = strings.TrimPrefix(call, "WriteFile:")
+		default:
+			continue
+		}
+		if writePath != testPath && writePath != statePathOf(testTarget()) {
+			t.Errorf("wrote undeclared path %q", writePath)
 		}
 	}
 	content, ok := f.files["/mnt/pool/apps/mytool/unmanaged.env"]
@@ -328,11 +334,17 @@ func TestReconcileRuntimeMissingRegistrationRecreatesWithoutTouchingData(t *test
 		t.Errorf("data file = %q (exists=%v), want preserved", content, ok)
 	}
 	for _, call := range f.callList() {
-		if strings.HasPrefix(call, "WriteFile:") {
-			path := strings.TrimPrefix(call, "WriteFile:")
-			if path != testPath && path != statePathOf(testTarget()) {
-				t.Errorf("wrote undeclared path %q", path)
-			}
+		var writePath string
+		switch {
+		case strings.HasPrefix(call, "WriteFileOrdinary:"):
+			writePath = strings.TrimPrefix(call, "WriteFileOrdinary:")
+		case strings.HasPrefix(call, "WriteFile:"):
+			writePath = strings.TrimPrefix(call, "WriteFile:")
+		default:
+			continue
+		}
+		if writePath != testPath && writePath != statePathOf(testTarget()) {
+			t.Errorf("wrote undeclared path %q", writePath)
 		}
 	}
 }

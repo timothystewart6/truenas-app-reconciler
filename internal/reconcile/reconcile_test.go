@@ -47,9 +47,21 @@ func ownedFixture(t *testing.T) (*fakeClient, *Reconciler) {
 	return f, newTestReconciler(f)
 }
 
-// testTarget is the fixture target.
+// testTarget is the fixture target. It is ordinary: the fixture Compose
+// document references no deployment-time variable, so its rendered bytes are
+// its authored bytes and the destination takes the ordinary write path.
 func testTarget() Target {
 	return Target{AppName: testApp, Path: testPath}
+}
+
+// secretTarget is the fixture target marked secret-capable, as a desired
+// Compose document that references a deployment-time variable would be: the
+// destination is protected from the first byte and converged passes verify
+// the protection.
+func secretTarget() Target {
+	t := testTarget()
+	t.SecretCapable = true
+	return t
 }
 
 // seedAppliedMarker installs an applied apply-state record for the target,
@@ -99,7 +111,7 @@ func assertNoAppMutation(t *testing.T, f *fakeClient) {
 		if strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("unexpected app mutation call %q", c)
 		}
-		if strings.HasPrefix(c, "WriteFile:") && c != "WriteFile:"+statePath {
+		if strings.HasPrefix(c, "WriteFile") && c != "WriteFileOrdinary:"+statePath {
 			t.Errorf("unexpected write call %q", c)
 		}
 	}
@@ -122,7 +134,7 @@ func TestReconcileNoOpWhenConverged(t *testing.T) {
 	}
 	// A true no-op writes nothing at all, apply state included.
 	for _, c := range f.callList() {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("unexpected mutation call %q on converged target", c)
 		}
 	}
@@ -378,7 +390,7 @@ func TestReconcileFirstRunAdoptsConvergedTarget(t *testing.T) {
 		t.Errorf("second Actions = %v, want no-op after adoption", res2.Actions)
 	}
 	for _, c := range f.callList()[before:] {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("unexpected call %q on no-op after adoption", c)
 		}
 	}
@@ -423,10 +435,10 @@ func TestReconcilePendingClaimWrittenBeforeMutation(t *testing.T) {
 	statePath := statePathOf(testTarget())
 	claimIdx, fileWriteIdx, redeployIdx := -1, -1, -1
 	for i, c := range f.callList() {
-		if claimIdx < 0 && c == "WriteFile:"+statePath {
+		if claimIdx < 0 && c == "WriteFileOrdinary:"+statePath {
 			claimIdx = i
 		}
-		if fileWriteIdx < 0 && c == "WriteFile:"+testPath {
+		if fileWriteIdx < 0 && c == "WriteFileOrdinary:"+testPath {
 			fileWriteIdx = i
 		}
 		if redeployIdx < 0 && strings.HasPrefix(c, "RedeployApp:") {
@@ -649,7 +661,7 @@ func TestReconcileAmbiguousAppRefused(t *testing.T) {
 		t.Errorf("error = %v, want ambiguous-app refusal", err)
 	}
 	for _, c := range f.callList() {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("ambiguous app was mutated: %q", c)
 		}
 	}
@@ -772,7 +784,7 @@ func TestReconcileCreateVerifyAdoptNoOpWithStoredEnvelope(t *testing.T) {
 		t.Errorf("adoption pass: converged=%v actions=%v, want converged with no actions", res2.Converged, res2.Actions)
 	}
 	for _, c := range f.callList()[before:] {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("adoption pass mutated the target: %q", c)
 		}
 	}
@@ -791,7 +803,7 @@ func TestReconcileCreateVerifyAdoptNoOpWithStoredEnvelope(t *testing.T) {
 		t.Errorf("no-op pass: converged=%v actions=%v, want converged with no actions", res3.Converged, res3.Actions)
 	}
 	for _, c := range f.callList()[before:] {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("no-op pass wrote or mutated: %q", c)
 		}
 	}
@@ -842,7 +854,7 @@ func TestReconcileFalsePositiveConfigRefused(t *testing.T) {
 		t.Errorf("error = %v, want ambiguous-app refusal", err)
 	}
 	for _, c := range f.callList() {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("false-positive config was mutated: %q", c)
 		}
 	}
@@ -966,7 +978,7 @@ func TestReconcileReadErrorAborts(t *testing.T) {
 		t.Errorf("error = %v, want wrapped permission error", err)
 	}
 	for _, c := range f.callList() {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("mutation happened despite read failure: %q", c)
 		}
 	}
@@ -1157,7 +1169,7 @@ func TestReconcileSettleTimeoutRefuses(t *testing.T) {
 		t.Errorf("error = %v, want settle timeout", err)
 	}
 	for _, c := range f.callList() {
-		if strings.HasPrefix(c, "WriteFile:") || strings.HasPrefix(c, "RedeployApp:") {
+		if strings.HasPrefix(c, "WriteFile") || strings.HasPrefix(c, "RedeployApp:") {
 			t.Errorf("mutation happened while app was unsettled: %q", c)
 		}
 	}
@@ -1397,7 +1409,7 @@ func equalActions(got, want []Action) bool {
 func orderWriteBeforeRedeploy(calls []string) bool {
 	writeIdx, redeployIdx := -1, -1
 	for i, c := range calls {
-		if strings.HasPrefix(c, "WriteFile:") && writeIdx < 0 {
+		if strings.HasPrefix(c, "WriteFile") && writeIdx < 0 {
 			writeIdx = i
 		}
 		if strings.HasPrefix(c, "RedeployApp:") && redeployIdx < 0 {
@@ -1410,7 +1422,7 @@ func orderWriteBeforeRedeploy(calls []string) bool {
 func orderWriteBeforeCreate(calls []string) bool {
 	writeIdx, createIdx := -1, -1
 	for i, c := range calls {
-		if strings.HasPrefix(c, "WriteFile:") && writeIdx < 0 {
+		if strings.HasPrefix(c, "WriteFile") && writeIdx < 0 {
 			writeIdx = i
 		}
 		if strings.HasPrefix(c, "CreateApp:") && createIdx < 0 {

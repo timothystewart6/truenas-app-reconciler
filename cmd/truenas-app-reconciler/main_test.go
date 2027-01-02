@@ -17,7 +17,17 @@ const (
 	testDest    = "/mnt/pool/apps/mytool/docker-compose.yml"
 	testEnvDest = "/mnt/pool/apps/mytool/.env"
 	testCompose = "services:\n  web:\n    image: nginx:alpine\n"
+	// secretCompose references a deployment-time variable, so the rendered
+	// bytes may carry resolved secret inputs and the destination takes the
+	// protection flow. With DEPLOY_TAG=alpine in the process environment it
+	// renders byte-identical to testCompose.
+	secretCompose = "services:\n  web:\n    image: nginx:${DEPLOY_TAG}\n"
 )
+
+// secretEnviron supplies DEPLOY_TAG=alpine to the interpolation boundary.
+func secretEnviron() func() []string {
+	return func() []string { return []string{"DEPLOY_TAG=alpine"} }
+}
 
 // testEnv builds the environment lookup for a run against the fake API with
 // synthetic credentials only.
@@ -594,10 +604,10 @@ func TestRunWriteProtectionTightensWorldReadableDestination(t *testing.T) {
 	convergedApp(t, f)
 	f.setFile(testDest, []byte("services:\n  web:\n    image: nginx:old\n"))
 	f.setFileMode(testDest, 0o644)
-	composePath := writeCompose(t, testCompose)
+	composePath := writeCompose(t, secretCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), secretEnviron())
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -656,10 +666,10 @@ func TestRunWriteProtectionPreCreatesMissingDestination(t *testing.T) {
 		"include":  []any{testDest},
 		"services": map[string]any{},
 	})
-	composePath := writeCompose(t, testCompose)
+	composePath := writeCompose(t, secretCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), secretEnviron())
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -709,5 +719,115 @@ func TestRunWriteProtectionPreCreatesMissingDestination(t *testing.T) {
 	}
 	if string(content) != testCompose {
 		t.Errorf("destination content = %q, want the desired bytes", content)
+	}
+}
+
+// TestRunOrdinaryTargetSkipsProtection proves the scoping end to end: a
+// desired Compose document with no variable references renders to its
+// authored bytes, so the destination takes the ordinary write (no mode
+// requested, no protection calls) even though the seeded file is
+// world-readable.
+func TestRunOrdinaryTargetSkipsProtection(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	f.setFile(testDest, []byte("services:\n  web:\n    image: nginx:old\n"))
+	f.setFileMode(testDest, 0o644)
+	composePath := writeCompose(t, testCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "converged") {
+		t.Errorf("stdout = %q, want a converged outcome", stdout.String())
+	}
+	contentIdx := -1
+	for i, p := range f.putRecords() {
+		if p.path == testDest && p.bodyLen > 0 {
+			contentIdx = i
+			break
+		}
+	}
+	if contentIdx < 0 {
+		t.Fatalf("no content put for the destination: %+v", f.putRecords())
+	}
+	if mode := f.putRecords()[contentIdx].mode; mode != 0 {
+		t.Errorf("ordinary content put mode = %o, want 0 (no mode requested)", mode)
+	}
+	if len(f.permChangesSeen()) != 0 {
+		t.Errorf("unexpected setperm calls: %+v", f.permChangesSeen())
+	}
+	if len(f.mkdirRequestsSeen()) != 0 {
+		t.Errorf("unexpected mkdir calls: %+v", f.mkdirRequestsSeen())
+	}
+	if got := f.fileMode(testDest); got != 0o644 {
+		t.Errorf("final destination mode = %o, want the preserved 0644", got)
+	}
+}
+
+// TestRunConvergedExposedDestinationIsTightened proves the content-equal
+// protection pass end to end: a converged secret-capable destination that
+// was exposed out-of-band is tightened on the next run with the dedicated
+// setperm chmod (no content put, no redeploy), and the follow-up run is a
+// true no-op.
+func TestRunConvergedExposedDestinationIsTightened(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	composePath := writeCompose(t, secretCompose)
+	var stdout, stderr strings.Builder
+
+	// First run: adopt the converged target and record the applied revision.
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), secretEnviron())
+	if code != exitOK {
+		t.Fatalf("first run exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if got := f.fileMode(testDest); got != 0o600 {
+		t.Fatalf("first run final mode = %o, want 0600", got)
+	}
+
+	// Out-of-band exposure on a converged destination.
+	f.setFileMode(testDest, 0o644)
+	putsBefore := len(f.putRecords())
+	redelloysBefore := len(f.callsFor("app.redeploy"))
+
+	stdout.Reset()
+	stderr.Reset()
+	code = run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), secretEnviron())
+	if code != exitOK {
+		t.Fatalf("second run exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "applied: protect") {
+		t.Errorf("stdout = %q, want the protect action disclosed", stdout.String())
+	}
+	perms := f.permChangesSeen()
+	if len(perms) != 1 || perms[0].path != testDest || perms[0].mode != "0600" {
+		t.Errorf("setperm calls = %+v, want exactly one 0600 tightening of the destination", perms)
+	}
+	for _, p := range f.putRecords()[putsBefore:] {
+		if p.path == testDest {
+			t.Errorf("the protection pass wrote content: %+v", p)
+		}
+	}
+	if len(f.callsFor("app.redeploy")) != redelloysBefore {
+		t.Error("the protection pass triggered a redeploy")
+	}
+	if got := f.fileMode(testDest); got != 0o600 {
+		t.Errorf("final destination mode = %o, want 0600", got)
+	}
+
+	// The stable follow-up is a true zero-write no-op.
+	stdout.Reset()
+	stderr.Reset()
+	permsBefore := len(f.permChangesSeen())
+	code = run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), secretEnviron())
+	if code != exitOK {
+		t.Fatalf("third run exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if len(f.permChangesSeen()) != permsBefore {
+		t.Error("the stable follow-up re-tightened an already-protected destination")
+	}
+	if strings.Contains(stdout.String(), "applied:") {
+		t.Errorf("stdout = %q, want a no-change outcome", stdout.String())
 	}
 }

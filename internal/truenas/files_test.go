@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -65,7 +67,7 @@ func TestWriteFileUploadsMode384WithoutAppend(t *testing.T) {
 	}
 }
 
-func TestProtectFileEmptyBodyWithAppendAndCreate(t *testing.T) {
+func TestProtectFileEmptyBodyCreateOnly(t *testing.T) {
 	srv := newMockServer(t)
 	c, err := New(Config{
 		BaseURL:  srv.URL,
@@ -78,35 +80,150 @@ func TestProtectFileEmptyBodyWithAppendAndCreate(t *testing.T) {
 	defer c.Close()
 
 	const path = "/mnt/apps/test/compose.yaml"
-	if _, err := c.ProtectFile(context.Background(), path, true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.ProtectFile(context.Background(), path, false); err != nil {
+	if _, err := c.ProtectFile(context.Background(), path); err != nil {
 		t.Fatal(err)
 	}
 
-	for i, wantAppend := range []bool{true, false} {
-		method, params := decodeUploadMeta(t, srv, i)
-		if method != "filesystem.put" {
-			t.Fatalf("upload %d method = %q", i, method)
-		}
-		opts := params[1].(map[string]any)
-		if opts["mode"] != float64(384) {
-			t.Errorf("upload %d mode = %v, want 384", i, opts["mode"])
-		}
-		appendFlag, present := opts["append"]
-		if wantAppend && (!present || appendFlag != true) {
-			t.Errorf("upload %d append = %v (present=%v), want true", i, appendFlag, present)
-		}
-		if !wantAppend && present {
-			t.Errorf("upload %d must not carry append", i)
-		}
-		srv.mu.Lock()
-		body := srv.uploads[i].FilePart
-		srv.mu.Unlock()
-		if len(body) != 0 {
-			t.Errorf("upload %d body len = %d, want 0 (empty-body protection)", i, len(body))
-		}
+	method, params := decodeUploadMeta(t, srv, 0)
+	if method != "filesystem.put" {
+		t.Fatalf("method = %q", method)
+	}
+	opts := params[1].(map[string]any)
+	if opts["mode"] != float64(384) {
+		t.Errorf("mode = %v, want 384", opts["mode"])
+	}
+	if _, present := opts["append"]; present {
+		t.Error("the append option is gone: an existing destination is tightened via setperm, never an empty-body put")
+	}
+	srv.mu.Lock()
+	body := srv.uploads[0].FilePart
+	srv.mu.Unlock()
+	if len(body) != 0 {
+		t.Errorf("body len = %d, want 0 (empty-body pre-create)", len(body))
+	}
+}
+
+func TestWriteFileOrdinaryOmitsMode(t *testing.T) {
+	srv := newMockServer(t)
+	c, err := New(Config{
+		BaseURL:  srv.URL,
+		App:      Identity{APIKey: "k", Username: "u"},
+		Transfer: Identity{APIKey: "k", Username: "u"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	const path = "/mnt/apps/test/compose.yaml"
+	if _, err := c.WriteFileOrdinary(context.Background(), path, bytes.NewReader([]byte("services: {}\n"))); err != nil {
+		t.Fatal(err)
+	}
+	method, params := decodeUploadMeta(t, srv, 0)
+	if method != "filesystem.put" {
+		t.Fatalf("method = %q, want filesystem.put", method)
+	}
+	if params[0] != path {
+		t.Errorf("params[0] = %v, want %q", params[0], path)
+	}
+	opts, ok := params[1].(map[string]any)
+	if !ok {
+		t.Fatalf("params[1] is %T, want options object", params[1])
+	}
+	if _, present := opts["mode"]; present {
+		t.Errorf("ordinary write must not request a mode, got %v; the middleware must skip the post-write chmod", opts["mode"])
+	}
+	if _, present := opts["append"]; present {
+		t.Error("ordinary write must not carry append")
+	}
+	srv.mu.Lock()
+	body := srv.uploads[0].FilePart
+	srv.mu.Unlock()
+	if string(body) != "services: {}\n" {
+		t.Error("the content body was not uploaded unchanged")
+	}
+}
+
+func TestUploadFailureNeverEchoesBody(t *testing.T) {
+	srv := newMockServer(t)
+	srv.mu.Lock()
+	srv.uploadErrStatus = http.StatusBadGateway
+	srv.uploadErrBody = "upstream internal trace dump SENTINEL"
+	srv.mu.Unlock()
+	c, err := New(Config{
+		BaseURL:  srv.URL,
+		App:      Identity{APIKey: "k", Username: "u"},
+		Transfer: Identity{APIKey: "k", Username: "u"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	_, err = c.WriteFile(context.Background(), "/mnt/apps/test/compose.yaml", bytes.NewReader([]byte("x")))
+	if err == nil {
+		t.Fatal("expected the upload failure to propagate")
+	}
+	if !strings.Contains(err.Error(), "HTTP 502") {
+		t.Errorf("error = %v, want the status code as the diagnostic", err)
+	}
+	if strings.Contains(err.Error(), "SENTINEL") || strings.Contains(err.Error(), "upstream") {
+		t.Error("the server body was echoed into the error")
+	}
+}
+
+func TestStatRejectsMissingOrCorruptMetadata(t *testing.T) {
+	const sentinel = "reply-sentinel"
+	cases := []struct {
+		name        string
+		drop        string
+		negativeUID bool
+	}{
+		{name: "missing type", drop: "type"},
+		{name: "missing mode", drop: "mode"},
+		{name: "missing uid", drop: "uid"},
+		{name: "missing realpath", drop: "realpath"},
+		{name: "missing acl", drop: "acl"},
+		{name: "negative uid", drop: "", negativeUID: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newMockServer(t)
+			srv.dispatchFn = func(req *rpcRequest) (*rpcResponse, bool) {
+				if req.Method != "filesystem.stat" {
+					return srv.dispatch(req)
+				}
+				result := map[string]any{
+					"type": "FILE", "mode": 33188, "uid": 0,
+					"realpath": "/mnt/apps/test/" + sentinel, "acl": false,
+				}
+				if tc.drop != "" {
+					delete(result, tc.drop)
+				}
+				if tc.negativeUID {
+					result["uid"] = -1
+				}
+				raw, _ := json.Marshal(result)
+				return success(req.ID, raw), true
+			}
+			c, err := New(Config{
+				BaseURL:  srv.URL,
+				App:      Identity{APIKey: "k", Username: "u"},
+				Transfer: Identity{APIKey: "k", Username: "u"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+
+			_, err = c.Stat(context.Background(), "/mnt/apps/test/compose.yaml")
+			if err == nil {
+				t.Fatal("expected a fail-closed error for missing or corrupt metadata")
+			}
+			if strings.Contains(err.Error(), sentinel) {
+				t.Error("the reply content was echoed into the error")
+			}
+		})
 	}
 }
 
@@ -211,7 +328,7 @@ func TestStatMapsENOENTScoped(t *testing.T) {
 			}), true
 		}
 		result, _ := json.Marshal(map[string]any{
-			"type": "FILE", "mode": 33188, "realpath": paths[0], "acl": false,
+			"type": "FILE", "mode": 33188, "uid": 0, "realpath": paths[0], "acl": false,
 		})
 		return success(req.ID, result), true
 	}

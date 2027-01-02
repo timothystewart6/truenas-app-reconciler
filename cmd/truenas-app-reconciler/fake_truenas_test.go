@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -388,28 +389,43 @@ func (f *fakeMiddleware) dispatch(req *rpcRequest) *rpcResponse {
 		if err := json.Unmarshal(req.Params, &params); err != nil || len(params) == 0 {
 			return ok(map[string]any{})
 		}
-		path := params[0]
+		statPath := params[0]
 		f.mu.Lock()
-		_, exists := f.files[path]
-		f.mu.Unlock()
+		_, exists := f.files[statPath]
+		isDir := false
 		if !exists {
+			// Synthesize a trusted parent-directory entry for any path that
+			// directly contains a stored file, mirroring the middleware:
+			// directories exist independently of the files table.
+			for k := range f.files {
+				if path.Dir(k) == statPath {
+					isDir = true
+					break
+				}
+			}
+		}
+		f.mu.Unlock()
+		if !exists && !isDir {
 			return &rpcResponse{
 				JSONRPC: "2.0",
 				ID:      &id,
 				Error: &rpcError{
 					Code:    -32001,
-					Message: "Path " + path + " not found",
+					Message: "Path " + statPath + " not found",
 					Data:    json.RawMessage(`{"errname":"ENOENT"}`),
 				},
 			}
 		}
+		if isDir {
+			return ok(map[string]any{"type": "DIRECTORY", "mode": 0o755, "uid": 0, "realpath": statPath, "acl": false})
+		}
 		f.mu.Lock()
-		mode, hasMode := f.fileModes[path]
+		mode, hasMode := f.fileModes[statPath]
 		f.mu.Unlock()
 		if !hasMode {
 			mode = 0o600
 		}
-		return ok(map[string]any{"type": "FILE", "mode": mode, "uid": 0, "realpath": path, "acl": false})
+		return ok(map[string]any{"type": "FILE", "mode": mode, "uid": 0, "realpath": statPath, "acl": false})
 	case "filesystem.setperm":
 		var args []map[string]any
 		if err := json.Unmarshal(req.Params, &args); err == nil && len(args) > 0 {
@@ -614,13 +630,18 @@ func (f *fakeMiddleware) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unexpected filesystem.put path", http.StatusBadRequest)
 		return
 	}
-	mode := 0o600
+	// A put with no mode option mirrors the middleware skipping its post-write
+	// chmod entirely: the recorded mode is 0 (not requested), an existing
+	// file keeps its mode, and a new file lands at the umask default 0644.
+	mode := 0
+	hasMode := false
 	appendMode := false
 	if len(meta.Params) > 1 {
 		var opts map[string]any
 		if err := json.Unmarshal(meta.Params[1], &opts); err == nil {
 			if m, ok := opts["mode"].(float64); ok {
 				mode = int(m)
+				hasMode = true
 			}
 			appendMode, _ = opts["append"].(bool)
 		}
@@ -638,12 +659,21 @@ func (f *fakeMiddleware) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Lock()
 	// append=true opens for append: an empty-body protect put never touches
-	// existing content. Every put sets the file's mode, mirroring the
-	// middleware's post-write chmod. (Inlined: setFile takes the same mutex.)
+	// existing content. A requested mode is applied after the body lands,
+	// mirroring the middleware's post-write chmod; no mode requested keeps
+	// the existing mode and lands a new file at 0644. (Inlined: setFile
+	// takes the same mutex.)
 	if !(appendMode && len(content) == 0) {
+		_, existed := f.files[path]
 		f.files[path] = content
+		if hasMode {
+			f.fileModes[path] = uint32(mode)
+		} else if !existed {
+			if _, has := f.fileModes[path]; !has {
+				f.fileModes[path] = 0o644
+			}
+		}
 	}
-	f.fileModes[path] = uint32(mode)
 	f.puts = append(f.puts, putRecord{path: path, mode: mode, append: appendMode, bodyLen: len(content)})
 	f.mu.Unlock()
 	f.record("filesystem.put")

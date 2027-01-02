@@ -382,12 +382,16 @@ func (g *mutationGate) WriteFile(ctx context.Context, path string, r io.Reader) 
 	return g.dispatchAndWait(ctx, func() (truenas.JobHandle, error) { return g.inner.WriteFile(ctx, path, r) })
 }
 
-func (g *mutationGate) ProtectFile(ctx context.Context, path string, appendExisting bool) (truenas.JobHandle, error) {
+func (g *mutationGate) WriteFileOrdinary(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return g.dispatchAndWait(ctx, func() (truenas.JobHandle, error) {
-		return g.inner.ProtectFile(ctx, path, appendExisting)
-	})
+	return g.dispatchAndWait(ctx, func() (truenas.JobHandle, error) { return g.inner.WriteFileOrdinary(ctx, path, r) })
+}
+
+func (g *mutationGate) ProtectFile(ctx context.Context, path string) (truenas.JobHandle, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.dispatchAndWait(ctx, func() (truenas.JobHandle, error) { return g.inner.ProtectFile(ctx, path) })
 }
 
 func (g *mutationGate) SetPerm(ctx context.Context, path, mode string) (truenas.JobHandle, error) {

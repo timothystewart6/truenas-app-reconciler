@@ -28,6 +28,12 @@ type AppClient interface {
 	CreateApp(ctx context.Context, req truenas.CreateAppRequest) (truenas.JobHandle, error)
 	RedeployApp(ctx context.Context, appName string) (truenas.JobHandle, error)
 	WriteFile(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error)
+	// WriteFileOrdinary uploads content without requesting a mode, so the
+	// middleware skips its post-write chmod: an existing file keeps its mode
+	// (a protected file is never relaxed by a rewrite) and a new file lands
+	// at the umask default. It is the ordinary write for managed content
+	// with no evidence of secret capability.
+	WriteFileOrdinary(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error)
 	ReadFile(ctx context.Context, path string) (io.ReadCloser, error)
 	WaitJob(ctx context.Context, h truenas.JobHandle) error
 	// Stat returns filesystem metadata for a path (type, mode, realpath, ACL
@@ -38,11 +44,11 @@ type AppClient interface {
 	// chmod-error removal, so it either exists protected or not at all. An
 	// already-existing path is tolerated and left unchanged.
 	MkdirProtected(ctx context.Context, path string) error
-	// ProtectFile writes an empty body with mode 0600 to establish or tighten
-	// a destination's permissions before secret content is uploaded.
-	// appendExisting=true opens for append and never truncates existing
-	// content; false creates the file when absent.
-	ProtectFile(ctx context.Context, path string, appendExisting bool) (truenas.JobHandle, error)
+	// ProtectFile writes an empty body with mode 0600 to pre-create a missing
+	// destination protected, before secret content is uploaded. It creates
+	// the file only when absent; existing destinations are tightened through
+	// SetPerm instead, which never rewrites content.
+	ProtectFile(ctx context.Context, path string) (truenas.JobHandle, error)
 	// SetPerm tightens an existing destination's permissions through the
 	// supported filesystem.setperm API without touching its content. It is a
 	// job: the caller waits, then re-stats to confirm the mode landed.
@@ -69,6 +75,11 @@ const (
 	// a declared service is missing or short of its declared container count,
 	// or a container crashed, while the app was otherwise converged.
 	RepairRuntimeAction ActionKind = "repair-runtime"
+	// ProtectAction tightened the permissions of a content-converged
+	// secret-capable destination with the dedicated filesystem.setperm
+	// chmod. It carries no content write and no lifecycle action: the bytes
+	// were already the desired ones, and only the mode changed.
+	ProtectAction ActionKind = "protect"
 )
 
 // Action records one mutation performed during a reconcile.
@@ -384,13 +395,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	}
 
 	if app == nil {
-		// Missing registration: claim the apply, restore the files first so the
-		// include resolves at deploy time, then create the app with the external
-		// include. The create deploy applies the current bytes, so the applied
-		// record is written only after the create verifies and settles.
+		// Missing registration: verify the protection of any content-converged
+		// secret-capable file first (fail closed before the claim), then claim
+		// the apply, restore the files first so the include resolves at deploy
+		// time, and create the app with the external include. The create deploy
+		// applies the current bytes, so the applied record is written only
+		// after the create verifies and settles.
+		protectActions, err := r.protectConvergedFiles(ctx, target, drifted)
+		if err != nil {
+			return Result{}, err
+		}
 		if err := r.writeApplyState(ctx, target, claimRecord(st, rev, desiredExternal, false, 0)); err != nil {
 			return Result{}, err
 		}
+		res.Actions = append(res.Actions, protectActions...)
 		if needWrite {
 			actions, err := r.writeDrifted(ctx, target, drifted)
 			if err != nil {
@@ -430,6 +448,19 @@ func (r *Reconciler) Reconcile(ctx context.Context, target Target, desired []byt
 	if !owned {
 		return Result{}, fmt.Errorf("reconcile: app %q exists but does not reference destination %q; refusing to take over an ambiguous app", target.AppName, target.Path)
 	}
+
+	// 5a. Content-converged secret-capable destinations must still be
+	// protected. Drift detection is content-only, so a mode changed
+	// out-of-band on a converged destination is visible only here: exposed
+	// destinations are tightened with setperm (no content write, no
+	// lifecycle action) and missing evidence fails the pass closed before
+	// any other mutation. Already-protected destinations cost one Stat and
+	// keep the pass a zero-write no-op.
+	protectActions, err := r.protectConvergedFiles(ctx, target, drifted)
+	if err != nil {
+		return res, err
+	}
+	res.Actions = append(res.Actions, protectActions...)
 
 	// 5b. Runtime drift detection for an app that would otherwise be a no-op.
 	// The declared services come from the desired Compose document, and the
@@ -635,7 +666,10 @@ func (r *Reconciler) writeApplyState(ctx context.Context, target Target, st appl
 	if err != nil {
 		return fmt.Errorf("reconcile: encode apply state: %w", err)
 	}
-	return r.writeVerified(ctx, statePathOf(target), data)
+	// The apply-state sidecar is an ordinary file: a revision digest and
+	// ledger record, never secret content, so it takes the ordinary write
+	// path that never changes a mode.
+	return r.writeVerified(ctx, statePathOf(target), data, false)
 }
 
 // recordApplied writes the final applied record for a verified revision and
@@ -669,7 +703,7 @@ func (r *Reconciler) fileState(ctx context.Context, path string, desired []byte)
 // managed files yields the single-Compose-file set, preserving prior behavior.
 func (t Target) managedFiles(desired []byte) []ManagedFile {
 	files := make([]ManagedFile, 0, len(t.Files)+1)
-	files = append(files, ManagedFile{Path: t.Path, Content: desired})
+	files = append(files, ManagedFile{Path: t.Path, Content: desired, SecretCapable: t.SecretCapable})
 	files = append(files, t.Files...)
 	return files
 }
@@ -699,7 +733,7 @@ func (r *Reconciler) driftedFiles(ctx context.Context, target Target, desired []
 func (r *Reconciler) writeDrifted(ctx context.Context, target Target, drifted []ManagedFile) ([]Action, error) {
 	var actions []Action
 	for _, mf := range drifted {
-		if err := r.writeVerified(ctx, mf.Path, mf.Content); err != nil {
+		if err := r.writeVerified(ctx, mf.Path, mf.Content, mf.SecretCapable); err != nil {
 			return nil, err
 		}
 		actions = append(actions, Action{Kind: WriteFileAction, App: target.AppName, Path: mf.Path})
@@ -707,17 +741,29 @@ func (r *Reconciler) writeDrifted(ctx context.Context, target Target, drifted []
 	return actions, nil
 }
 
-// writeVerified protects the destination, writes content to path, waits for
-// the native job, confirms the bytes landed by reading them back rather than
-// trusting the job result, and confirms the destination ended with a protected
-// POSIX mode. Every managed write carries this flow: rendered Compose can
-// contain resolved secret bytes, so no destination is ever written unprotected
-// (see docs/contract.md).
-func (r *Reconciler) writeVerified(ctx context.Context, path string, content []byte) error {
-	if err := r.protectDestination(ctx, path); err != nil {
-		return err
+// writeVerified writes content to path, waits for the native job, and
+// confirms the bytes landed by reading them back rather than trusting the job
+// result. secretCapable selects the flow: a secret-capable destination is
+// protected before the upload (trusted parent, verified ownership, protected
+// mode) and Stat-verified again after it, because rendered Compose can
+// contain resolved secret bytes; an ordinary destination takes the ordinary
+// write, which requests no mode and therefore never changes one (see
+// docs/contract.md). Both flows verify the read-back.
+func (r *Reconciler) writeVerified(ctx context.Context, path string, content []byte, secretCapable bool) error {
+	if secretCapable {
+		if err := r.protectDestination(ctx, path); err != nil {
+			return err
+		}
 	}
-	job, err := r.client.WriteFile(ctx, path, bytes.NewReader(content))
+	var (
+		job truenas.JobHandle
+		err error
+	)
+	if secretCapable {
+		job, err = r.client.WriteFile(ctx, path, bytes.NewReader(content))
+	} else {
+		job, err = r.client.WriteFileOrdinary(ctx, path, bytes.NewReader(content))
+	}
 	if err != nil {
 		return fmt.Errorf("reconcile: write %q: %w", path, err)
 	}
@@ -736,7 +782,10 @@ func (r *Reconciler) writeVerified(ctx context.Context, path string, content []b
 	if !bytes.Equal(actual, content) {
 		return fmt.Errorf("reconcile: %q did not converge after write", path)
 	}
-	return r.verifyPrivate(ctx, path)
+	if secretCapable {
+		return r.verifyPrivate(ctx, path)
+	}
+	return nil
 }
 
 // protectDestination establishes a destination protected from the first byte
@@ -760,6 +809,9 @@ func (r *Reconciler) protectDestination(ctx context.Context, path string) error 
 		return fmt.Errorf("reconcile: stat destination %q before write: %w", path, err)
 	}
 	if err := checkDestStat(path, st); err != nil {
+		return err
+	}
+	if err := r.checkParent(ctx, path); err != nil {
 		return err
 	}
 	if st.Mode&0o077 == 0 {
@@ -790,14 +842,17 @@ func (r *Reconciler) protectDestination(ctx context.Context, path string) error 
 }
 
 // protectMissingDestination pre-creates a missing destination protected: the
-// parent directory at 0700 (existing directories are left untouched) and the
-// file itself as an empty body at mode 0600, verified before any content is
-// uploaded.
+// parent directory at 0700 (an existing directory keeps its mode), the parent
+// Stat-gated as trusted before any mutation, and the file itself as an empty
+// body at mode 0600, verified before any content is uploaded.
 func (r *Reconciler) protectMissingDestination(ctx context.Context, destPath string) error {
 	if err := r.client.MkdirProtected(ctx, path.Dir(destPath)); err != nil {
 		return fmt.Errorf("reconcile: pre-create destination directory for %q: %w", destPath, err)
 	}
-	job, err := r.client.ProtectFile(ctx, destPath, false)
+	if err := r.checkParent(ctx, destPath); err != nil {
+		return err
+	}
+	job, err := r.client.ProtectFile(ctx, destPath)
 	if err != nil {
 		return fmt.Errorf("reconcile: pre-create protected destination %q: %w", destPath, err)
 	}
@@ -840,18 +895,149 @@ func checkDestStat(path string, st *truenas.FileStat) error {
 	return nil
 }
 
-// verifyPrivate confirms a written destination ended with a protected POSIX
-// mode, so a post-write chmod that failed to land fails the pass instead of
-// leaving secret bytes world-readable.
+// checkParent Stats the destination's parent directory and applies the
+// trusted-parent gate before any secret-capable mutation. Both protection
+// branches rely on the parent: the empty pre-create keeps the middleware's
+// new-file window free of secret bytes only while no non-root process can
+// reach into the directory, and the setperm-before-upload argument only
+// holds while the parent cannot interpose. A parent that is not a directory,
+// resolves by realpath elsewhere (a symlinked parent, which the file-level
+// realpath check cannot see because middleware stat reports the requested
+// absolute path for regular files), is not root-owned, carries an extended
+// ACL, or is group- or other-writable, fails the pass closed. Newly created
+// parents are 0700 root-owned by MkdirProtected; existing 0755 root app
+// directories pass. The gate bounds, not closes, the race: the stat and the
+// put are separate calls, and the residual window stays inside the root
+// trust boundary (see docs/contract.md).
+func (r *Reconciler) checkParent(ctx context.Context, destPath string) error {
+	parent := path.Dir(destPath)
+	st, err := r.client.Stat(ctx, parent)
+	if err != nil {
+		return fmt.Errorf("reconcile: stat parent directory of %q: %w", destPath, err)
+	}
+	if err := checkTrustedParent(parent, st); err != nil {
+		return err
+	}
+	return nil
+}
+
+// checkTrustedParent rejects parent directories the protection policy cannot
+// trust. The checks are the directory analog of checkDestStat plus the
+// writable-by-others bound: mode 0755 passes, 0775 and 0777 fail.
+func checkTrustedParent(parent string, st *truenas.FileStat) error {
+	if st.Type != "DIRECTORY" {
+		return fmt.Errorf("reconcile: parent directory %q is not a directory; refusing to write", parent)
+	}
+	if st.Realpath != parent {
+		return fmt.Errorf("reconcile: parent directory %q resolves elsewhere (symlinked parent); refusing to write", parent)
+	}
+	if st.UID != 0 {
+		return fmt.Errorf("reconcile: parent directory %q is not root-owned (uid %d); refusing to rely on a foreign parent", parent, st.UID)
+	}
+	if st.ACL {
+		return fmt.Errorf("reconcile: parent directory %q carries an extended ACL; refusing to rely on POSIX mode alone", parent)
+	}
+	if st.Mode&0o022 != 0 {
+		return fmt.Errorf("reconcile: parent directory %q is group- or other-writable (mode %03o); refusing to write", parent, st.Mode)
+	}
+	return nil
+}
+
+// verifyPrivate confirms a written destination ended as a regular, root-owned,
+// realpath-canonical, ACL-free file with a protected POSIX mode, so a
+// post-write chmod that failed to land fails the pass instead of leaving
+// secret bytes world-readable. The Stat reply itself is required-metadata
+// validated by the client before any of these gates read it.
 func (r *Reconciler) verifyPrivate(ctx context.Context, path string) error {
 	st, err := r.client.Stat(ctx, path)
 	if err != nil {
 		return fmt.Errorf("reconcile: stat written destination %q: %w", path, err)
 	}
+	if err := checkDestStat(path, st); err != nil {
+		return err
+	}
 	if st.Mode&0o077 != 0 {
 		return fmt.Errorf("reconcile: destination %q is not protected after write", path)
 	}
 	return nil
+}
+
+// protectConvergedFiles verifies the protection of every secret-capable
+// managed file whose content already matches the desired state. Drift
+// detection is content-only, so a mode changed out-of-band on a converged
+// destination is invisible to it; this pass closes that hole on every run.
+// An exposed destination is tightened with the dedicated filesystem.setperm
+// chmod (no content write, no lifecycle action); missing evidence, a
+// refusal, or a mode that does not land fails the pass closed before any
+// other mutation. Drifted and missing files are skipped: their writes carry
+// the full protection flow. A destination that is already protected costs
+// one Stat and yields no action, so a converged target stays a zero-write
+// no-op and a stable follow-up records nothing.
+func (r *Reconciler) protectConvergedFiles(ctx context.Context, target Target, drifted []ManagedFile) ([]Action, error) {
+	driftedPaths := make(map[string]bool, len(drifted))
+	for _, mf := range drifted {
+		driftedPaths[mf.Path] = true
+	}
+	var actions []Action
+	check := func(mf ManagedFile) error {
+		if !mf.SecretCapable || driftedPaths[mf.Path] {
+			return nil
+		}
+		tightened, err := r.protectEqualFile(ctx, mf.Path)
+		if err != nil {
+			return err
+		}
+		if tightened {
+			actions = append(actions, Action{Kind: ProtectAction, App: target.AppName, Path: mf.Path})
+		}
+		return nil
+	}
+	if err := check(ManagedFile{Path: target.Path, SecretCapable: target.SecretCapable}); err != nil {
+		return nil, err
+	}
+	for _, mf := range target.Files {
+		if err := check(mf); err != nil {
+			return nil, err
+		}
+	}
+	return actions, nil
+}
+
+// protectEqualFile verifies one content-converged secret-capable destination
+// is still protected, tightening it with setperm when its mode exposes bits
+// beyond the owner. It returns whether a tightening was performed. Any stat
+// failure is unknown state and fails closed, including a path that vanished
+// after its content was just observed to match: a concurrent change is not
+// evidence of anything.
+func (r *Reconciler) protectEqualFile(ctx context.Context, destPath string) (bool, error) {
+	st, err := r.client.Stat(ctx, destPath)
+	if err != nil {
+		return false, fmt.Errorf("reconcile: stat converged destination %q: %w", destPath, err)
+	}
+	if err := checkDestStat(destPath, st); err != nil {
+		return false, err
+	}
+	if st.Mode&0o077 == 0 {
+		return false, nil
+	}
+	job, err := r.client.SetPerm(ctx, destPath, "0600")
+	if err != nil {
+		return false, fmt.Errorf("reconcile: protect converged destination %q: %w", destPath, err)
+	}
+	if err := r.client.WaitJob(ctx, job); err != nil {
+		return false, fmt.Errorf("reconcile: protect converged destination %q: %w", destPath, err)
+	}
+	st, err = r.client.Stat(ctx, destPath)
+	if err != nil {
+		return false, fmt.Errorf("reconcile: stat converged destination %q after protect: %w", destPath, err)
+	}
+	if err := checkDestStat(destPath, st); err != nil {
+		return false, err
+	}
+	if st.Mode&0o077 != 0 {
+		return false, fmt.Errorf("reconcile: converged destination %q did not converge to a protected mode", destPath)
+	}
+	return true, nil
 }
 
 // createAndVerify creates the missing custom app with the external include,

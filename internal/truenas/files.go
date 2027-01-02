@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"strings"
@@ -24,38 +25,53 @@ func isFileMissing(jobErr string) bool {
 	return strings.Contains(jobErr, "is not a file")
 }
 
-// privateFileMode is the POSIX mode every managed destination file receives
+// privateFileMode is the POSIX mode a secret-capable destination receives
 // through filesystem.put (0o600): readable and writable by the root transfer
-// identity only. v0.3.0 stores rendered Compose documents that can contain
-// resolved secret bytes, so no managed file is ever world-readable. The
-// middleware applies the mode with a post-write chmod, so ProtectFile and the
-// Stat-verification flow in internal/reconcile establish the protection
-// before secret bytes are uploaded; see docs/contract.md.
+// identity only. Rendered Compose documents that reference deployment-time
+// variables can contain resolved secret bytes, so those destinations are
+// never world-readable. The middleware applies the mode with a post-write
+// chmod, so ProtectFile and the Stat-verification flow in internal/reconcile
+// establish the protection before secret bytes are uploaded; see
+// docs/contract.md.
 const privateFileMode = 384 // 0o600
 
 // WriteFile uploads content to path via the supported multipart
-// POST /_upload endpoint, which invokes filesystem.put with mode 0600. It requires
-// FULL_ADMIN; scoped accounts get metadata-only filesystem access. The
-// middleware creates parent directories. No checksum travels on the wire;
-// callers that need integrity should read the file back with ReadFile.
-// It returns the job that performs the write.
+// POST /_upload endpoint, which invokes filesystem.put with mode 0600. It is
+// the secret-capable write: callers pair it with the protection flow in
+// internal/reconcile so the destination is protected before and after the
+// upload. It requires FULL_ADMIN; scoped accounts get metadata-only
+// filesystem access. The middleware creates parent directories. No checksum
+// travels on the wire; callers that need integrity should read the file back
+// with ReadFile. It returns the job that performs the write.
 func (c *Client) WriteFile(ctx context.Context, path string, r io.Reader) (JobHandle, error) {
-	return c.putFile(ctx, path, r, false)
+	return c.putFile(ctx, path, r, privateFileMode)
 }
 
-// ProtectFile establishes or tightens a destination's permissions before any
-// secret bytes are uploaded: it writes an empty body through the same
-// filesystem.put path with mode 0600. appendExisting=true opens the file for
-// append, so an existing file's content is never truncated or rewritten and
-// the call only tightens its mode; false creates the file when absent. The
-// middleware's post-write chmod means the protected mode lands only after the
-// (empty) body is on disk, so callers must Stat-verify the mode before
-// uploading real content.
-func (c *Client) ProtectFile(ctx context.Context, path string, appendExisting bool) (JobHandle, error) {
-	return c.putFile(ctx, path, bytes.NewReader(nil), appendExisting)
+// WriteFileOrdinary uploads content through the same filesystem.put flow
+// WITHOUT requesting a mode: the middleware then skips its post-write chmod
+// entirely, an existing file keeps whatever mode it already has (so a
+// protected 0600 file is never relaxed by a rewrite), and a new file lands at
+// the umask default. It is the ordinary write for managed content with no
+// evidence of secret capability, preserving the pre-protection behavior.
+func (c *Client) WriteFileOrdinary(ctx context.Context, path string, r io.Reader) (JobHandle, error) {
+	return c.putFile(ctx, path, r, 0)
 }
 
-func (c *Client) putFile(ctx context.Context, path string, r io.Reader, appendExisting bool) (JobHandle, error) {
+// ProtectFile pre-creates a missing destination protected: it writes an empty
+// body through the same filesystem.put path with mode 0600. The middleware's
+// post-write chmod means the protected mode lands only after the (empty) body
+// is on disk, so callers must Stat-verify the mode before uploading real
+// content. An existing path is never rewritten by this call: the reconciler
+// tightens existing destinations through filesystem.setperm instead, which
+// changes the mode without any content write.
+func (c *Client) ProtectFile(ctx context.Context, path string) (JobHandle, error) {
+	return c.putFile(ctx, path, bytes.NewReader(nil), privateFileMode)
+}
+
+// putFile performs the multipart upload. mode 0 requests no mode at all, so
+// the middleware skips its post-write chmod; any other value is the POSIX
+// mode the middleware applies after the body lands.
+func (c *Client) putFile(ctx context.Context, path string, r io.Reader, mode int) (JobHandle, error) {
 	if path == "" || !strings.HasPrefix(path, "/") {
 		return JobHandle{}, fmt.Errorf("truenas: file path must be absolute")
 	}
@@ -67,9 +83,9 @@ func (c *Client) putFile(ctx context.Context, path string, r io.Reader, appendEx
 	if err != nil {
 		return JobHandle{}, fmt.Errorf("truenas: build upload: %w", err)
 	}
-	options := map[string]any{"mode": privateFileMode}
-	if appendExisting {
-		options["append"] = true
+	options := map[string]any{}
+	if mode != 0 {
+		options["mode"] = mode
 	}
 	meta, err := json.Marshal(map[string]any{
 		"method": "filesystem.put",
@@ -114,7 +130,10 @@ func (c *Client) putFile(ctx context.Context, path string, r io.Reader, appendEx
 		return JobHandle{}, fmt.Errorf("%w: POST /_upload rejected (HTTP %d)", ErrUnauthorized, resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return JobHandle{}, fmt.Errorf("truenas: POST /_upload failed: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		// The response body is untrusted server content and may carry
+		// server-internal text, so it is never echoed; the status code is
+		// the whole diagnostic.
+		return JobHandle{}, fmt.Errorf("truenas: POST /_upload failed: HTTP %d", resp.StatusCode)
 	}
 
 	var out struct {
@@ -132,7 +151,10 @@ func (c *Client) putFile(ctx context.Context, path string, r io.Reader, appendEx
 // policy consumes. It never carries file content. Mode holds only the POSIX
 // permission bits (st_mode & 0o777). UID is the owner user id: TrueNAS
 // middleware file operations run as root, so a managed destination that is not
-// root-owned fails the protection policy closed.
+// root-owned fails the protection policy closed. Every field is required:
+// Stat rejects a reply that omits or corrupts any gate input instead of
+// decoding a missing value as zero, because a zero mode would pass the
+// protection gate and a zero uid would pass the root-ownership gate.
 type FileStat struct {
 	Type     string // FILE | DIRECTORY | SYMLINK | OTHER
 	Mode     uint32
@@ -159,19 +181,38 @@ func (c *Client) Stat(ctx context.Context, path string) (*FileStat, error) {
 		return nil, err
 	}
 	var st struct {
-		Type     string `json:"type"`
-		Mode     int    `json:"mode"`
-		UID      int    `json:"uid"`
-		Realpath string `json:"realpath"`
-		ACL      bool   `json:"acl"`
+		Type     *string `json:"type"`
+		Mode     *int    `json:"mode"`
+		UID      *int    `json:"uid"`
+		Realpath *string `json:"realpath"`
+		ACL      *bool   `json:"acl"`
 	}
 	if err := json.Unmarshal(raw, &st); err != nil {
 		// The reply is untrusted server content; never echo it.
 		return nil, errors.New("truenas: filesystem.stat: unexpected result shape")
 	}
+	// Every protection gate input must be present and in range before it can
+	// be trusted: a missing field decoded as a zero value would fabricate
+	// evidence (mode 0 reads as protected, uid 0 reads as root-owned). The
+	// errors never quote the reply.
+	if st.Type == nil || *st.Type == "" {
+		return nil, errors.New("truenas: filesystem.stat: missing type metadata")
+	}
+	if st.Mode == nil || *st.Mode < 0 {
+		return nil, errors.New("truenas: filesystem.stat: missing or out-of-range mode metadata")
+	}
+	if st.UID == nil || *st.UID < 0 || *st.UID > math.MaxUint32 {
+		return nil, errors.New("truenas: filesystem.stat: missing or out-of-range uid metadata")
+	}
+	if st.Realpath == nil || *st.Realpath == "" {
+		return nil, errors.New("truenas: filesystem.stat: missing realpath metadata")
+	}
+	if st.ACL == nil {
+		return nil, errors.New("truenas: filesystem.stat: missing acl metadata")
+	}
 	// st_mode carries the POSIX file-type bits plus the permission bits;
 	// expose only the permission bits so callers can compare modes directly.
-	return &FileStat{Type: st.Type, Mode: uint32(st.Mode) & 0o777, UID: uint32(st.UID), Realpath: st.Realpath, ACL: st.ACL}, nil
+	return &FileStat{Type: *st.Type, Mode: uint32(*st.Mode) & 0o777, UID: uint32(*st.UID), Realpath: *st.Realpath, ACL: *st.ACL}, nil
 }
 
 // MkdirProtected creates a directory with mode 0700 and raise_chmod_error.

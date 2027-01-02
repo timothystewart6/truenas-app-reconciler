@@ -294,14 +294,20 @@ listing needs CATALOG_READ.
   `{"method":"filesystem.put","params":["/path/to/file",{"mode":384}]}`.
   Part 2 is named `file` and contains raw bytes. Auth is
   `Authorization: Bearer <key>`. Response is `{"job_id":<n>}`.
-  `filesystem.put` requires FULL_ADMIN and creates parent directories. Mode
-  0o600 is requested on every managed write so no destination is left
-  world-readable; the middleware applies it with a post-write chmod (see
-  Write protection below). No checksum travels on the wire; compute sha256
-  client-side and verify by reading the file back if integrity matters.
-  `ProtectFile` issues the same call with an empty body to establish or
-  tighten a destination's permissions before any content is uploaded;
-  `WriteFile` never carries an `append` option.
+  `filesystem.put` requires FULL_ADMIN and creates parent directories.
+  Mode 0o600 is requested only on secret-capable writes; the middleware
+  applies it with a post-write chmod (see Write protection below).
+  `WriteFileOrdinary` omits the mode option entirely, so the middleware
+  skips the chmod: an existing file keeps its current mode (a protected
+  0600 file is never relaxed by a rewrite) and a new file lands at the
+  umask default. Neither write ever carries an `append` option, and a
+  non-200 upload response is reported by its status code only because the
+  raw body is never echoed. No checksum travels on the wire; compute
+  sha256 client-side and verify by reading the file back if integrity
+  matters. `ProtectFile` issues the same put with an empty body at mode
+  0600 to pre-create a missing destination protected; it never rewrites
+  an existing path, since existing destinations are tightened through
+  `filesystem.setperm` instead.
 - Read: `core.download ["filesystem.get",["/path"],"<filename>",false]`
   returns `[job_id, "/_download/<id>?auth_token=<tok>"]` with a single-use
   token. Fetch the URL after the job completes.
@@ -340,9 +346,17 @@ absent.
 ## Write protection
 
 The reconciler never writes a destination without establishing it is
-protected before any secret-capable content reaches it. The protection flow
-in `internal/reconcile` is built on source-verified TS-25.10.10 middleware
-behavior:
+protected before any secret-capable content reaches it. Protection is
+scoped by render evidence, not applied to every write: a target is
+secret-capable only when its rendered Compose carries variable references
+(the conservative classification counts references that warned unset too),
+because rendered Compose is the only managed content that can contain
+resolved secret bytes. Declared extra managed files and the apply-state
+sidecar are contractually non-secret and take the ordinary write, which
+requests no mode and therefore never changes one, never relaxes a
+protected file, and never rejects a foreign-owned destination. The
+protection flow for secret-capable destinations in `internal/reconcile`
+is built on source-verified TS-25.10.10 middleware behavior:
 
 - `filesystem.put` creates a new file at `0666 & ~umask` and applies the
   requested mode with `os.chmod` only AFTER the body is on disk, so no put
@@ -372,15 +386,17 @@ behavior:
   reconciler never chmods an EXISTING app directory: tightening whole app
   dirs to 0700 can break workloads, so existing directories keep their mode
   and the file itself carries the protection.
-- The reconciler's flow per managed write is the scoped two-step file
-  approach, `Stat`-gated at every step: `Stat` the destination (fail closed
-  on any non-ENOENT error); when missing, `MkdirProtected` the parent at 0700
-  and `ProtectFile` an empty 0600 file, both Stat-verified before any payload;
-  when present, refuse anything that is not a regular file, resolves by
-  realpath to elsewhere, is not root-owned (middleware file operations run as
-  root, so a foreign owner contradicts the expected write path), or carries
-  an extended ACL (put never touches ACLs, no stripping is ever requested,
-  and inherited ACEs can expose beyond POSIX mode); then tighten with
+- The reconciler's flow per secret-capable write is the scoped two-step
+  file approach, `Stat`-gated at every step: `Stat` the destination (fail
+  closed on any non-ENOENT error); when missing, `MkdirProtected` the parent
+  at 0700 and `ProtectFile` an empty 0600 file, both Stat-verified before
+  any payload; when present, refuse anything that is not a regular file,
+  resolves by realpath to elsewhere, is not root-owned (middleware file
+  operations run as root, so a foreign owner contradicts the expected write
+  path), or carries an extended ACL (put never touches ACLs, no stripping is
+  ever requested, and inherited ACEs can expose beyond POSIX mode); both
+  branches Stat-gate the parent directory as trusted (see the trusted-parent
+  gate below) before any mutation; then tighten with
   `SetPerm` (`filesystem.setperm`, mode "0600", content untouched) when the
   existing mode exposes bits beyond the owner, re-Stat-verify the landed
   mode, and only then upload the content and Stat-verify the post-write mode.
@@ -391,32 +407,47 @@ behavior:
   available for detailed verification but the policy refuses on ANY ACL
   presence rather than judging triviality. When stat evidence is unavailable
   the flow fails closed and never claims the destination secure.
-- Preserved behavior: a converged destination is a true no-op (no writes, no
-  protection calls), an already-protected file is left byte- and mode-identical
-  across retries, and a rollback to a different desired version reuses the same
-  verified flow. Unmanaged and externally managed files are never touched.
+- Preserved behavior: a converged, already-protected destination is a true
+  no-op beyond the one Stat of the equal-content pass below, an
+  already-protected file is left byte- and mode-identical across retries and
+  ordinary rewrites, and a rollback to a different desired version reuses the
+  same verified flow. Unmanaged and externally managed files are never
+  touched.
 
-Trusted-parent and race bounds: middleware file operations run as root, and
-every managed destination is verified root-owned. A root-owned parent
-directory (0700 for newly created ones, the existing 755 app dirs otherwise)
-is writable only by root, so no non-root process can swap or write the
-destination during the put window; the realpath gate rejects symlink
-indirection. The residual TOCTOU lies inside the root trust boundary: a
-compromised root process could still interpose, and no public API can make
-put itself mode-atomic.
+Trusted-parent gate: every secret-capable mutation Stats the parent
+directory first and refuses it unless it is a real DIRECTORY that resolves by
+realpath to itself, is root-owned, carries no extended ACL, and is not
+group- or other-writable, both before tightening an existing destination and
+after creating a missing one. A symlinked, foreign-owned, ACL-bearing, or
+group-writable parent fails the flow closed before any content leaves the
+process, so no non-root process can swap or write the destination during the
+put window. The gate bounds but does not close the stat-to-put race: the
+residual TOCTOU lies inside the root trust boundary, where a compromised root
+process could still interpose and no public API can make put itself
+mode-atomic.
+
+Equal-content protection pass: drift detection is content-only, so a mode
+changed out-of-band on a converged destination is invisible to it. Every run
+therefore Stats each secret-capable content-converged file once and tightens
+an exposed one through `filesystem.setperm` (recorded as a `protect` action:
+no content write, no lifecycle action), failing closed on any missing
+evidence, refusal, or mode that does not land. A file already protected costs
+one Stat and records nothing, so a converged target stays a zero-write no-op
+and a stable follow-up records no action.
 
 Residual: a brand-new destination still has the middleware's new-file window
 (0644 content-on-disk before the post-write chmod). The empty pre-create and
 the 0700 parent mean that window carries no secret bytes and is unreachable
-by non-root processes, but it is not closable through the public API. A
-follow-up mode-remediation pass (stat plus tighten for equal-content
-destinations) is tracked separately; drift detection is content-only, so a
-converged file that was exposed out-of-band is not tightened until its next
-write.
+by non-root processes, but it is not closable through the public API.
 
 `filesystem.stat` replies carry `type`, `mode` (POSIX st_mode, including the
 file-type bits), `uid`, `gid`, `acl`, and `realpath`. The client exposes only
-the permission bits (`st_mode & 0o777`) plus `UID` in `FileStat`.
+the permission bits (`st_mode & 0o777`) plus `UID` in `FileStat`. Every gate
+input is required metadata: the client rejects a reply that omits or corrupts
+`type`, `mode`, `uid`, `realpath`, or `acl`, or that carries an out-of-range
+mode or uid, instead of decoding a missing value as zero, because a
+fabricated mode 0 would read as protected and uid 0 would read as
+root-owned.
 
 `filesystem.mkdir` is single-arguments on this middleware (`{"path": ...,
 "options": {"mode": "0700", "raise_chmod_error": true}}`) and returns EEXIST
@@ -440,9 +471,10 @@ Package `internal/truenas`:
 - `CreateApp(ctx, CreateAppRequest)`, `UpdateApp(ctx, name, yaml)`,
   `RedeployApp(ctx, name)`, `StartApp(ctx, name)`, `StopApp(ctx, name)`
 - `Job(ctx, handle)`, `WaitJob(ctx, handle)`, `Abort(ctx, handle)`
-- `WriteFile(ctx, path, reader)`, `ReadFile(ctx, path)`, `Stat(ctx, path)`
+- `WriteFile(ctx, path, reader)`, `WriteFileOrdinary(ctx, path, reader)`,
+  `ReadFile(ctx, path)`, `Stat(ctx, path)`
   (`*FileStat{Type, Mode, UID, Realpath, ACL}`), `MkdirProtected(ctx, path)`,
-  `ProtectFile(ctx, path, appendExisting)`, `SetPerm(ctx, path, mode)`
+  `ProtectFile(ctx, path)`, `SetPerm(ctx, path, mode)`
 
 Credentials are injected by the caller, never logged. TLS verification is on
 by default for both HTTPS and WSS; `Config.TLSConfig` applies to both. One
@@ -479,15 +511,25 @@ shutdown ordering does not need to cancel waits.
   and `custom_app` entries, `docker.status` success and error mapping, and one
   shared `auth.login_ex` handshake for concurrent first calls, `filesystem`
   metadata semantics (stat ENOENT mapping scoped to the errname, EPERM never
-  mapped, put mode 384 with no append on content writes, empty-body
-  ProtectFile append/create, mkdir 0700 with EEXIST tolerance and EPERM
+  mapped, put mode 384 with no append on secret writes, ordinary put without
+  a mode option, empty-body create-only ProtectFile, required-metadata stat
+  validation rejecting missing or corrupt gate inputs, upload failures never
+  echoing the response body, mkdir 0700 with EEXIST tolerance and EPERM
   propagation).
 - The write-protection flow is covered by fixture tests in `internal/reconcile`
   (pre-tighten before write, no redundant protect, missing-destination
-  pre-creation ordering, chmod-not-landed refusal, ACL/symlink/non-file
-  refusal, post-write mode gate, mkdir-failure refusal) and by end-to-end
-  entry-point tests in `cmd/truenas-app-reconciler` against a fake middleware
-  that speaks the protection calls.
+  pre-creation ordering, chmod-not-landed refusal, ACL/symlink/non-file/
+  foreign-owner refusal, trusted-parent refusals for group-writable,
+  foreign-owned, symlinked, and absent parents, post-write mode gate,
+  mkdir-failure refusal, ordinary targets skipping protection entirely,
+  ordinary writes never relaxing a protected file, and the equal-content pass
+  tightening an exposed converged destination with a stable zero-write
+  follow-up) and by end-to-end entry-point tests in
+  `cmd/truenas-app-reconciler` against a fake middleware that speaks the
+  protection calls, including the ordinary-target and converged-exposed
+  scenarios. `internal/batch` covers the secret-capable classification, and
+  `internal/reconcile` plus `internal/batch` cover both write variants in
+  ledger and drift accounting.
 - The app and container state derivation above is source-verified against the
   pinned TS-25.10.10 middleware (`plugins/apps/ix_apps/query.py`,
   `resources.py`, `compose_utils.py`) and probed locally with Docker Compose
