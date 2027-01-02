@@ -291,12 +291,17 @@ listing needs CATALOG_READ.
 
 - Write: `POST https://<host>/_upload` multipart/form-data with at most 5
   parts. Part 1 is named `data` and contains JSON
-  `{"method":"filesystem.put","params":["/path/to/file",{"mode":420}]}`.
+  `{"method":"filesystem.put","params":["/path/to/file",{"mode":384}]}`.
   Part 2 is named `file` and contains raw bytes. Auth is
   `Authorization: Bearer <key>`. Response is `{"job_id":<n>}`.
-  `filesystem.put` requires FULL_ADMIN and creates parent directories. No
-  checksum travels on the wire; compute sha256 client-side and verify by
-  reading the file back if integrity matters.
+  `filesystem.put` requires FULL_ADMIN and creates parent directories. Mode
+  0o600 is requested on every managed write so no destination is left
+  world-readable; the middleware applies it with a post-write chmod (see
+  Write protection below). No checksum travels on the wire; compute sha256
+  client-side and verify by reading the file back if integrity matters.
+  `ProtectFile` issues the same call with an empty body to establish or
+  tighten a destination's permissions before any content is uploaded;
+  `WriteFile` never carries an `append` option.
 - Read: `core.download ["filesystem.get",["/path"],"<filename>",false]`
   returns `[job_id, "/_download/<id>?auth_token=<tok>"]` with a single-use
   token. Fetch the URL after the job completes.
@@ -326,9 +331,63 @@ listing needs CATALOG_READ.
 | -32001 | TRUENAS_CALL_ERROR, data {error, errname, reason, trace, extra} |
 
 ENOTAUTHENTICATED means auth is required; EACCES means the session expired.
-Both map to `ErrUnauthorized`. `ErrNotFound` is not mapped from a global
-errname; missing files are detected from the filesystem.get job error in
-`ReadFile`, as described above.
+Both map to `ErrUnauthorized`. `ErrNotFound` is never mapped from a global
+errname: `ReadFile` detects missing files from the scoped filesystem.get job
+error, and `Stat` maps `filesystem.stat`'s ENOENT errname to `ErrNotFound`
+only when the structured errname matches, so unrelated failures never read as
+absent.
+
+## Write protection
+
+The reconciler never writes a destination without establishing it is
+protected before any secret-capable content reaches it. The protection flow
+in `internal/reconcile` is built on source-verified TS-25.10.10 middleware
+behavior:
+
+- `filesystem.put` creates a new file at `0666 & ~umask` and applies the
+  requested mode with `os.chmod` only AFTER the body is on disk, so no put
+  can be mode-atomic. `middlewared` runs with systemd's default `UMask=0022`
+  (confirmed live with `systemctl show middlewared -p UMask`), so the new-file
+  window lands at 0644. A requested mode is also applied after the write, so
+  it RELAXES a pre-existing 0600 file back to 0644; `mode: null` would skip
+  the chmod entirely and preserve an existing mode.
+- No supported API pre-establishes a restrictive FILE mode before content:
+  put's mode is post-write, `file_receive` is private, and 25.10's filesystem
+  plugin has no chmod/chown. The supported pre-establishment is directory
+  level: `filesystem.mkdir` accepts an octal `mode`, creates the directory
+  with `raise_chmod_error`, and removes a new directory whose chmod failed, so
+  the directory either exists protected or not at all. It also restricts
+  creation to `/mnt/` by realpath.
+- The reconciler's flow per managed write: `Stat` the destination (fail
+  closed on any non-ENOENT error); when missing, `MkdirProtected` the parent
+  at 0700 and `ProtectFile` an empty 0600 file, both Stat-verified; when
+  present, refuse anything that is not a regular file, resolves by realpath to
+  elsewhere, or carries an NFSv4 ACL (put never touches ACLs, and inherited
+  ACEs can expose beyond POSIX mode); then pre-tighten with an empty-body
+  `ProtectFile` append when the existing mode exposes bits beyond the owner,
+  re-Stat-verify, and only then upload the content and Stat-verify the
+  post-write mode. A chmod that did not land fails the pass instead of
+  reporting success.
+
+Residual: a brand-new destination still has the middleware's new-file window
+(0644 content-on-disk before the chmod) when its parent could not be created
+at 0700, and the window itself is not closable through the public API. The
+0700 parent blocks traversal during the window; this residual is documented
+per acceptance and cannot be removed without a mode-safe server-side write.
+
+`filesystem.stat` replies carry `type`, `mode` (POSIX st_mode, including the
+file-type bits), `uid`, `gid`, `acl`, and `realpath`. The client exposes only
+the permission bits (`st_mode & 0o777`) in `FileStat`.
+
+`filesystem.mkdir` is single-arguments on this middleware (`{"path": ...,
+"options": {"mode": "0700", "raise_chmod_error": true}}`) and returns EEXIST
+for an already-existing path, which the client tolerates without touching
+existing directories.
+
+Live ACL probe on the deployment datasets (25.10.10): `aclmode=discard`,
+`aclinherit=discard` on the app datasets, and seeded compose files measured
+644 root:root with no ACL, confirming the ACL caveat is theoretical there and
+the protection checks remain defense-in-depth.
 
 ## Client surface
 
@@ -342,7 +401,9 @@ Package `internal/truenas`:
 - `CreateApp(ctx, CreateAppRequest)`, `UpdateApp(ctx, name, yaml)`,
   `RedeployApp(ctx, name)`, `StartApp(ctx, name)`, `StopApp(ctx, name)`
 - `Job(ctx, handle)`, `WaitJob(ctx, handle)`, `Abort(ctx, handle)`
-- `WriteFile(ctx, path, reader)`, `ReadFile(ctx, path)`
+- `WriteFile(ctx, path, reader)`, `ReadFile(ctx, path)`, `Stat(ctx, path)`
+  (`*FileStat{Type, Mode, Realpath, ACL}`), `MkdirProtected(ctx, path)`,
+  `ProtectFile(ctx, path, appendExisting)`
 
 Credentials are injected by the caller, never logged. TLS verification is on
 by default for both HTTPS and WSS; `Config.TLSConfig` applies to both. One
@@ -377,7 +438,17 @@ shutdown ordering does not need to cancel waits.
   connection failure wrapping, error mapping, concurrent call correlation,
   close semantics, the batch inventory paged scan with `extra.retrieve_config`
   and `custom_app` entries, `docker.status` success and error mapping, and one
-  shared `auth.login_ex` handshake for concurrent first calls.
+  shared `auth.login_ex` handshake for concurrent first calls, `filesystem`
+  metadata semantics (stat ENOENT mapping scoped to the errname, EPERM never
+  mapped, put mode 384 with no append on content writes, empty-body
+  ProtectFile append/create, mkdir 0700 with EEXIST tolerance and EPERM
+  propagation).
+- The write-protection flow is covered by fixture tests in `internal/reconcile`
+  (pre-tighten before write, no redundant protect, missing-destination
+  pre-creation ordering, chmod-not-landed refusal, ACL/symlink/non-file
+  refusal, post-write mode gate, mkdir-failure refusal) and by end-to-end
+  entry-point tests in `cmd/truenas-app-reconciler` against a fake middleware
+  that speaks the protection calls.
 - The app and container state derivation above is source-verified against the
   pinned TS-25.10.10 middleware (`plugins/apps/ix_apps/query.py`,
   `resources.py`, `compose_utils.py`) and probed locally with Docker Compose

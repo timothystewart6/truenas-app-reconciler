@@ -30,6 +30,19 @@ type AppClient interface {
 	WriteFile(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error)
 	ReadFile(ctx context.Context, path string) (io.ReadCloser, error)
 	WaitJob(ctx context.Context, h truenas.JobHandle) error
+	// Stat returns filesystem metadata for a path (type, mode, realpath, ACL
+	// presence) without reading its content. A missing path maps to
+	// truenas.ErrNotFound.
+	Stat(ctx context.Context, path string) (*truenas.FileStat, error)
+	// MkdirProtected creates a directory with mode 0700 and server-side
+	// chmod-error removal, so it either exists protected or not at all. An
+	// already-existing path is tolerated and left unchanged.
+	MkdirProtected(ctx context.Context, path string) error
+	// ProtectFile writes an empty body with mode 0600 to establish or tighten
+	// a destination's permissions before secret content is uploaded.
+	// appendExisting=true opens for append and never truncates existing
+	// content; false creates the file when absent.
+	ProtectFile(ctx context.Context, path string, appendExisting bool) (truenas.JobHandle, error)
 }
 
 // compile-time proof that the real client satisfies the interface.
@@ -690,9 +703,16 @@ func (r *Reconciler) writeDrifted(ctx context.Context, target Target, drifted []
 	return actions, nil
 }
 
-// writeVerified writes content to path, waits for the native job, and confirms
-// the bytes landed by reading them back rather than trusting the job result.
+// writeVerified protects the destination, writes content to path, waits for
+// the native job, confirms the bytes landed by reading them back rather than
+// trusting the job result, and confirms the destination ended with a protected
+// POSIX mode. Every managed write carries this flow: rendered Compose can
+// contain resolved secret bytes, so no destination is ever written unprotected
+// (see docs/contract.md).
 func (r *Reconciler) writeVerified(ctx context.Context, path string, content []byte) error {
+	if err := r.protectDestination(ctx, path); err != nil {
+		return err
+	}
 	job, err := r.client.WriteFile(ctx, path, bytes.NewReader(content))
 	if err != nil {
 		return fmt.Errorf("reconcile: write %q: %w", path, err)
@@ -711,6 +731,110 @@ func (r *Reconciler) writeVerified(ctx context.Context, path string, content []b
 	}
 	if !bytes.Equal(actual, content) {
 		return fmt.Errorf("reconcile: %q did not converge after write", path)
+	}
+	return r.verifyPrivate(ctx, path)
+}
+
+// protectDestination establishes a destination protected from the first byte
+// of secret content before WriteFile uploads it. The middleware's filesystem
+// .put creates new files at 0666&~umask and applies the requested mode only
+// after the body is on disk (verified against TS-25.10.10; see
+// docs/contract.md), so a plain write can never be mode-atomic. An existing
+// destination is Stat-verified and, when its POSIX mode exposes bits beyond
+// the owner, pre-tightened with an empty-body protected write before any
+// content is uploaded. A missing destination gets its parent directory
+// pre-created at 0700 and an empty-body protected file pre-created, so the
+// only window in which the path can be world-readable carries no secret
+// bytes. Every fail-closed check aborts before content leaves the process.
+func (r *Reconciler) protectDestination(ctx context.Context, path string) error {
+	st, err := r.client.Stat(ctx, path)
+	if err != nil {
+		if errors.Is(err, truenas.ErrNotFound) {
+			return r.protectMissingDestination(ctx, path)
+		}
+		return fmt.Errorf("reconcile: stat destination %q before write: %w", path, err)
+	}
+	if err := checkDestStat(path, st); err != nil {
+		return err
+	}
+	if st.Mode&0o077 == 0 {
+		return nil
+	}
+	job, err := r.client.ProtectFile(ctx, path, true)
+	if err != nil {
+		return fmt.Errorf("reconcile: protect destination %q: %w", path, err)
+	}
+	if err := r.client.WaitJob(ctx, job); err != nil {
+		return fmt.Errorf("reconcile: protect destination %q: %w", path, err)
+	}
+	st, err = r.client.Stat(ctx, path)
+	if err != nil {
+		return fmt.Errorf("reconcile: stat destination %q after protect: %w", path, err)
+	}
+	if err := checkDestStat(path, st); err != nil {
+		return err
+	}
+	if st.Mode&0o077 != 0 {
+		return fmt.Errorf("reconcile: destination %q did not converge to a protected mode; refusing to upload content", path)
+	}
+	return nil
+}
+
+// protectMissingDestination pre-creates a missing destination protected: the
+// parent directory at 0700 (existing directories are left untouched) and the
+// file itself as an empty body at mode 0600, verified before any content is
+// uploaded.
+func (r *Reconciler) protectMissingDestination(ctx context.Context, destPath string) error {
+	if err := r.client.MkdirProtected(ctx, path.Dir(destPath)); err != nil {
+		return fmt.Errorf("reconcile: pre-create destination directory for %q: %w", destPath, err)
+	}
+	job, err := r.client.ProtectFile(ctx, destPath, false)
+	if err != nil {
+		return fmt.Errorf("reconcile: pre-create protected destination %q: %w", destPath, err)
+	}
+	if err := r.client.WaitJob(ctx, job); err != nil {
+		return fmt.Errorf("reconcile: pre-create protected destination %q: %w", destPath, err)
+	}
+	st, err := r.client.Stat(ctx, destPath)
+	if err != nil {
+		return fmt.Errorf("reconcile: stat pre-created destination %q: %w", destPath, err)
+	}
+	if err := checkDestStat(destPath, st); err != nil {
+		return err
+	}
+	if st.Mode&0o077 != 0 {
+		return fmt.Errorf("reconcile: pre-created destination %q did not converge to a protected mode; refusing to upload content", destPath)
+	}
+	return nil
+}
+
+// checkDestStat rejects destinations the protection policy cannot trust:
+// anything that is not a regular file, any path whose realpath differs from
+// the requested path (symlink indirection), and any entry carrying an NFSv4
+// ACL, where POSIX mode alone is not a reliable boundary.
+func checkDestStat(path string, st *truenas.FileStat) error {
+	if st.Type != "FILE" {
+		return fmt.Errorf("reconcile: destination %q is not a regular file; refusing to write", path)
+	}
+	if st.Realpath != path {
+		return fmt.Errorf("reconcile: destination %q resolves elsewhere (symlink indirection); refusing to write", path)
+	}
+	if st.ACL {
+		return fmt.Errorf("reconcile: destination %q carries an NFSv4 ACL; refusing to rely on POSIX mode alone", path)
+	}
+	return nil
+}
+
+// verifyPrivate confirms a written destination ended with a protected POSIX
+// mode, so a post-write chmod that failed to land fails the pass instead of
+// leaving secret bytes world-readable.
+func (r *Reconciler) verifyPrivate(ctx context.Context, path string) error {
+	st, err := r.client.Stat(ctx, path)
+	if err != nil {
+		return fmt.Errorf("reconcile: stat written destination %q: %w", path, err)
+	}
+	if st.Mode&0o077 != 0 {
+		return fmt.Errorf("reconcile: destination %q is not protected after write", path)
 	}
 	return nil
 }

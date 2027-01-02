@@ -265,6 +265,52 @@ func (f *fakeBatchClient) ReadFile(ctx context.Context, path string) (io.ReadClo
 	return io.NopCloser(bytes.NewReader(content)), nil
 }
 
+// Stat reproduces filesystem.stat: the batch fake reports seeded and
+// pre-created destinations as protected (0600); missing paths map to
+// ErrNotFound like the scoped ENOENT client mapping.
+func (f *fakeBatchClient) Stat(ctx context.Context, path string) (*truenas.FileStat, error) {
+	f.enter("filesystem.stat "+path, false)
+	defer f.leave(false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.files[path]; !ok {
+		return nil, fmt.Errorf("Path %s not found: %w", path, truenas.ErrNotFound)
+	}
+	return &truenas.FileStat{Type: "FILE", Mode: 0o600, Realpath: path}, nil
+}
+
+// MkdirProtected records the synchronous protected directory pre-creation.
+func (f *fakeBatchClient) MkdirProtected(ctx context.Context, path string) error {
+	f.enter("filesystem.mkdir "+path, true)
+	defer f.leave(true)
+	return nil
+}
+
+// ProtectFile reproduces the empty-body protected put. The recorded name is
+// deliberately distinct from filesystem.put so exact-match call assertions on
+// content writes remain valid.
+func (f *fakeBatchClient) ProtectFile(ctx context.Context, path string, appendExisting bool) (truenas.JobHandle, error) {
+	f.enter("filesystem.put-protected "+path, true)
+	defer f.leave(true)
+	if f.mutationDelay > 0 {
+		time.Sleep(f.mutationDelay)
+	}
+	// A dispatch failure aborts the protection before any file is created,
+	// mirroring the reconciler core failing closed and never reaching the
+	// content upload for that destination.
+	if _, ok := f.dispatchErrs[path]; ok {
+		return truenas.JobHandle{}, fmt.Errorf("dispatch failed for %s", path)
+	}
+	f.mu.Lock()
+	if !appendExisting {
+		if _, ok := f.files[path]; !ok {
+			f.files[path] = []byte{}
+		}
+	}
+	f.mu.Unlock()
+	return truenas.JobHandle{ID: 1}, nil
+}
+
 func (f *fakeBatchClient) WriteFile(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error) {
 	f.enter("filesystem.put "+path, true)
 	defer f.leave(true)

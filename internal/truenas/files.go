@@ -24,13 +24,38 @@ func isFileMissing(jobErr string) bool {
 	return strings.Contains(jobErr, "is not a file")
 }
 
+// privateFileMode is the POSIX mode every managed destination file receives
+// through filesystem.put (0o600): readable and writable by the root transfer
+// identity only. v0.3.0 stores rendered Compose documents that can contain
+// resolved secret bytes, so no managed file is ever world-readable. The
+// middleware applies the mode with a post-write chmod, so ProtectFile and the
+// Stat-verification flow in internal/reconcile establish the protection
+// before secret bytes are uploaded; see docs/contract.md.
+const privateFileMode = 384 // 0o600
+
 // WriteFile uploads content to path via the supported multipart
-// POST /_upload endpoint, which invokes filesystem.put. It requires
+// POST /_upload endpoint, which invokes filesystem.put with mode 0600. It requires
 // FULL_ADMIN; scoped accounts get metadata-only filesystem access. The
 // middleware creates parent directories. No checksum travels on the wire;
 // callers that need integrity should read the file back with ReadFile.
 // It returns the job that performs the write.
 func (c *Client) WriteFile(ctx context.Context, path string, r io.Reader) (JobHandle, error) {
+	return c.putFile(ctx, path, r, false)
+}
+
+// ProtectFile establishes or tightens a destination's permissions before any
+// secret bytes are uploaded: it writes an empty body through the same
+// filesystem.put path with mode 0600. appendExisting=true opens the file for
+// append, so an existing file's content is never truncated or rewritten and
+// the call only tightens its mode; false creates the file when absent. The
+// middleware's post-write chmod means the protected mode lands only after the
+// (empty) body is on disk, so callers must Stat-verify the mode before
+// uploading real content.
+func (c *Client) ProtectFile(ctx context.Context, path string, appendExisting bool) (JobHandle, error) {
+	return c.putFile(ctx, path, bytes.NewReader(nil), appendExisting)
+}
+
+func (c *Client) putFile(ctx context.Context, path string, r io.Reader, appendExisting bool) (JobHandle, error) {
 	if path == "" || !strings.HasPrefix(path, "/") {
 		return JobHandle{}, fmt.Errorf("truenas: file path must be absolute")
 	}
@@ -42,9 +67,13 @@ func (c *Client) WriteFile(ctx context.Context, path string, r io.Reader) (JobHa
 	if err != nil {
 		return JobHandle{}, fmt.Errorf("truenas: build upload: %w", err)
 	}
+	options := map[string]any{"mode": privateFileMode}
+	if appendExisting {
+		options["append"] = true
+	}
 	meta, err := json.Marshal(map[string]any{
 		"method": "filesystem.put",
-		"params": []any{path, map[string]any{"mode": 420}},
+		"params": []any{path, options},
 	})
 	if err != nil {
 		return JobHandle{}, fmt.Errorf("truenas: build upload: %w", err)
@@ -97,6 +126,73 @@ func (c *Client) WriteFile(ctx context.Context, path string, r io.Reader) (JobHa
 	// The upload job runs under the transfer session, so the handle carries
 	// that owner and Job/WaitJob/Abort route to the transfer session.
 	return JobHandle{ID: out.JobID, owner: jobOwnerTransfer}, nil
+}
+
+// FileStat is the filesystem metadata subset the reconciler's write-protection
+// policy consumes. It never carries file content. Mode is the raw st_mode
+// bits; callers mask S_IMODE themselves.
+type FileStat struct {
+	Type     string // FILE | DIRECTORY | SYMLINK | OTHER
+	Mode     uint32
+	Realpath string
+	ACL      bool // an NFSv4 ACL is present on the entry
+}
+
+// Stat returns filesystem metadata for path via filesystem.stat. A missing
+// path maps to ErrNotFound, scoped to the structured ENOENT errname so
+// unrelated failures never read as absent. It requires FULL_ADMIN through the
+// transfer identity, like the other file operations.
+func (c *Client) Stat(ctx context.Context, path string) (*FileStat, error) {
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return nil, fmt.Errorf("truenas: file path must be absolute")
+	}
+	raw, err := c.transfer.call(ctx, "filesystem.stat", []any{path})
+	if err != nil {
+		if isErrName(err, errNameENOENT) {
+			return nil, fmt.Errorf("%w: file %q does not exist on the server", ErrNotFound, path)
+		}
+		return nil, err
+	}
+	var st struct {
+		Type     string `json:"type"`
+		Mode     int    `json:"mode"`
+		Realpath string `json:"realpath"`
+		ACL      bool   `json:"acl"`
+	}
+	if err := json.Unmarshal(raw, &st); err != nil {
+		// The reply is untrusted server content; never echo it.
+		return nil, errors.New("truenas: filesystem.stat: unexpected result shape")
+	}
+	// st_mode carries the POSIX file-type bits plus the permission bits;
+	// expose only the permission bits so callers can compare modes directly.
+	return &FileStat{Type: st.Type, Mode: uint32(st.Mode) & 0o777, Realpath: st.Realpath, ACL: st.ACL}, nil
+}
+
+// MkdirProtected creates a directory with mode 0700 and raise_chmod_error.
+// The server verifies the requested mode after creation and removes a new
+// directory whose chmod failed, so the directory either exists protected or
+// not at all; 0700 survives the middleware's umask. The server also restricts
+// mkdir to /mnt/ (and admin SSH directories) by realpath, and anything other
+// than success or an already-existing path fails closed here.
+func (c *Client) MkdirProtected(ctx context.Context, path string) error {
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return fmt.Errorf("truenas: file path must be absolute")
+	}
+	_, err := c.transfer.call(ctx, "filesystem.mkdir", []any{
+		map[string]any{
+			"path": path,
+			"options": map[string]any{
+				"mode":              "0700",
+				"raise_chmod_error": true,
+			},
+		},
+	})
+	if err != nil && isErrName(err, errNameEEXIST) {
+		// The directory already exists; existing directories are never
+		// re-moded or removed by this call.
+		return nil
+	}
+	return err
 }
 
 // ReadFile streams the content of a dataset path via the supported download

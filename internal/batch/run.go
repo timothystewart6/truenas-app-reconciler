@@ -382,6 +382,27 @@ func (g *mutationGate) WriteFile(ctx context.Context, path string, r io.Reader) 
 	return g.dispatchAndWait(ctx, func() (truenas.JobHandle, error) { return g.inner.WriteFile(ctx, path, r) })
 }
 
+func (g *mutationGate) ProtectFile(ctx context.Context, path string, appendExisting bool) (truenas.JobHandle, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.dispatchAndWait(ctx, func() (truenas.JobHandle, error) {
+		return g.inner.ProtectFile(ctx, path, appendExisting)
+	})
+}
+
+// MkdirProtected is a synchronous middleware call (no job), so the gate
+// serializes it directly instead of dispatching a job handle.
+func (g *mutationGate) MkdirProtected(ctx context.Context, path string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.inner.MkdirProtected(ctx, path)
+}
+
+// Stat is a read: it passes through untouched, like the other reads.
+func (g *mutationGate) Stat(ctx context.Context, path string) (*truenas.FileStat, error) {
+	return g.inner.Stat(ctx, path)
+}
+
 func (g *mutationGate) CreateApp(ctx context.Context, req truenas.CreateAppRequest) (truenas.JobHandle, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

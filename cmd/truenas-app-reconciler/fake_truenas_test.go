@@ -42,6 +42,31 @@ type fakeMiddleware struct {
 	redeployContainers []any
 	rpcErrTemplate     string          // when set, app.query fails with this RPC error message
 	downloadResult     json.RawMessage // when set, core.download returns this raw result
+
+	// puts records each filesystem.put upload in order, so tests can assert
+	// the protection flow (empty-body protected writes, modes, append)
+	// without changing the call-name surface that callsFor reads.
+	puts []putRecord
+	// mkdirRequests records each filesystem.mkdir request in order.
+	mkdirRequests []mkdirRequest
+	// fileModes tracks POSIX permission bits per stored file; paths without
+	// an entry report 0600, mirroring seeded protected files. setFileMode
+	// installs an exposed mode for drift scenarios.
+	fileModes map[string]uint32
+}
+
+// putRecord is one recorded filesystem.put upload.
+type putRecord struct {
+	path    string
+	mode    int
+	append  bool
+	bodyLen int
+}
+
+// mkdirRequest is one recorded filesystem.mkdir request.
+type mkdirRequest struct {
+	path string
+	mode string
 }
 
 type fakeApp struct {
@@ -61,10 +86,11 @@ type fakeJob struct {
 func newFakeMiddleware(t *testing.T) *fakeMiddleware {
 	t.Helper()
 	f := &fakeMiddleware{
-		apps:    map[string]fakeApp{},
-		files:   map[string][]byte{},
-		jobs:    map[int]fakeJob{},
-		nextJob: 100,
+		apps:      map[string]fakeApp{},
+		files:     map[string][]byte{},
+		jobs:      map[int]fakeJob{},
+		fileModes: map[string]uint32{},
+		nextJob:   100,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/current", f.handleWS)
@@ -101,6 +127,39 @@ func (f *fakeMiddleware) setFile(path string, content []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.files[path] = content
+}
+
+// setFileMode installs the POSIX permission bits the fake reports for a
+// seeded file, reproducing a world-readable destination.
+func (f *fakeMiddleware) setFileMode(path string, mode uint32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fileModes[path] = mode
+}
+
+// fileMode reports the recorded permission bits for a path (0600 for files
+// without an entry).
+func (f *fakeMiddleware) fileMode(path string) uint32 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m, ok := f.fileModes[path]; ok {
+		return m
+	}
+	return 0o600
+}
+
+// putRecords returns a copy of the recorded filesystem.put uploads, in order.
+func (f *fakeMiddleware) putRecords() []putRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]putRecord(nil), f.puts...)
+}
+
+// mkdirRequestsSeen returns a copy of the recorded filesystem.mkdir requests.
+func (f *fakeMiddleware) mkdirRequestsSeen() []mkdirRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]mkdirRequest(nil), f.mkdirRequests...)
 }
 
 // getFile returns the stored content of a dataset path.
@@ -192,8 +251,9 @@ type rpcResponse struct {
 }
 
 type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
+	Code    int             `json:"code"`
+	Message string          `json:"message"`
+	Data    json.RawMessage `json:"data,omitempty"`
 }
 
 func (f *fakeMiddleware) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -307,6 +367,47 @@ func (f *fakeMiddleware) dispatch(req *rpcRequest) *rpcResponse {
 			rows = []map[string]any{}
 		}
 		return ok(rows)
+	case "filesystem.stat":
+		var params []string
+		if err := json.Unmarshal(req.Params, &params); err != nil || len(params) == 0 {
+			return ok(map[string]any{})
+		}
+		path := params[0]
+		f.mu.Lock()
+		_, exists := f.files[path]
+		f.mu.Unlock()
+		if !exists {
+			return &rpcResponse{
+				JSONRPC: "2.0",
+				ID:      &id,
+				Error: &rpcError{
+					Code:    -32001,
+					Message: "Path " + path + " not found",
+					Data:    json.RawMessage(`{"errname":"ENOENT"}`),
+				},
+			}
+		}
+		f.mu.Lock()
+		mode, hasMode := f.fileModes[path]
+		f.mu.Unlock()
+		if !hasMode {
+			mode = 0o600
+		}
+		return ok(map[string]any{"type": "FILE", "mode": mode, "realpath": path, "acl": false})
+	case "filesystem.mkdir":
+		var args []map[string]any
+		if err := json.Unmarshal(req.Params, &args); err == nil && len(args) > 0 {
+			if p, ok := args[0]["path"].(string); ok {
+				opts, _ := args[0]["options"].(map[string]any)
+				mode, _ := opts["mode"].(string)
+				f.mu.Lock()
+				f.mkdirRequests = append(f.mkdirRequests, mkdirRequest{path: p, mode: mode})
+				f.mu.Unlock()
+			}
+		}
+		// The fake does not model directory state; report success so the
+		// client-side protection flow proceeds.
+		return ok(nil)
 	case "docker.status":
 		f.mu.Lock()
 		state := f.dockerStatus
@@ -481,6 +582,17 @@ func (f *fakeMiddleware) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unexpected filesystem.put path", http.StatusBadRequest)
 		return
 	}
+	mode := 0o600
+	appendMode := false
+	if len(meta.Params) > 1 {
+		var opts map[string]any
+		if err := json.Unmarshal(meta.Params[1], &opts); err == nil {
+			if m, ok := opts["mode"].(float64); ok {
+				mode = int(m)
+			}
+			appendMode, _ = opts["append"].(bool)
+		}
+	}
 	filePart, _, err := r.FormFile("file")
 	if err != nil {
 		http.Error(w, "missing file part", http.StatusBadRequest)
@@ -492,7 +604,16 @@ func (f *fakeMiddleware) handleUpload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "read file part", http.StatusBadRequest)
 		return
 	}
-	f.setFile(path, content)
+	f.mu.Lock()
+	// append=true opens for append: an empty-body protect put never touches
+	// existing content. Every put sets the file's mode, mirroring the
+	// middleware's post-write chmod. (Inlined: setFile takes the same mutex.)
+	if !(appendMode && len(content) == 0) {
+		f.files[path] = content
+	}
+	f.fileModes[path] = uint32(mode)
+	f.puts = append(f.puts, putRecord{path: path, mode: mode, append: appendMode, bodyLen: len(content)})
+	f.mu.Unlock()
 	f.record("filesystem.put")
 	jobID := f.addJob("SUCCESS", "")
 	w.Header().Set("Content-Type", "application/json")

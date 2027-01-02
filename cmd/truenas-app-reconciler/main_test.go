@@ -583,3 +583,124 @@ func TestRunCrashedUnjudgedFailsClosed(t *testing.T) {
 		t.Errorf("unexpected mutation calls: %v", f.callLog())
 	}
 }
+
+// TestRunWriteProtectionTightensWorldReadableDestination proves the
+// protection flow end to end on a synthetic non-secret deploy: a drifted
+// world-readable destination is tightened with an empty-body protected put
+// (mode 0600, append) before the content put, and the run finishes with the
+// destination at 0600.
+func TestRunWriteProtectionTightensWorldReadableDestination(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	f.setFile(testDest, []byte("services:\n  web:\n    image: nginx:old\n"))
+	f.setFileMode(testDest, 0o644)
+	composePath := writeCompose(t, testCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "converged") {
+		t.Errorf("stdout = %q, want a converged outcome", stdout.String())
+	}
+	puts := f.putRecords()
+	var protectIdx, contentIdx = -1, -1
+	for i, p := range puts {
+		if p.path != testDest {
+			continue
+		}
+		if p.append && p.bodyLen == 0 && protectIdx < 0 {
+			protectIdx = i
+		}
+		if !p.append && p.bodyLen > 0 && contentIdx < 0 {
+			contentIdx = i
+		}
+	}
+	if protectIdx < 0 {
+		t.Fatalf("no empty-body protected put for the destination: %+v", puts)
+	}
+	if contentIdx < 0 {
+		t.Fatalf("no content put for the destination: %+v", puts)
+	}
+	if protectIdx > contentIdx {
+		t.Error("destination was not tightened before the content put")
+	}
+	if mode := puts[protectIdx].mode; mode != 0o600 {
+		t.Errorf("protect put mode = %o, want 0600", mode)
+	}
+	if mode := puts[contentIdx].mode; mode != 0o600 {
+		t.Errorf("content put mode = %o, want 0600", mode)
+	}
+	if got := f.fileMode(testDest); got != 0o600 {
+		t.Errorf("final destination mode = %o, want 0600", got)
+	}
+}
+
+// TestRunWriteProtectionPreCreatesMissingDestination proves the
+// missing-destination branch end to end: the parent directory is requested
+// at mode 0700, an empty 0600 file is pre-created before the content put,
+// and the run finishes with the destination at 0600 with the desired bytes.
+func TestRunWriteProtectionPreCreatesMissingDestination(t *testing.T) {
+	f := newFakeMiddleware(t)
+	// A registered app whose destination file is absent: the drift pass must
+	// restore it through the protected pre-creation flow.
+	f.setApp(testApp, "RUNNING", map[string]any{
+		"include":  []any{testDest},
+		"services": map[string]any{},
+	})
+	composePath := writeCompose(t, testCompose)
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
+	if code != exitOK {
+		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "converged") {
+		t.Errorf("stdout = %q, want a converged outcome", stdout.String())
+	}
+	dir := testDest[:strings.LastIndex(testDest, "/")]
+	var mkdirIdx = -1
+	for i, r := range f.mkdirRequestsSeen() {
+		if r.path == dir {
+			if r.mode != "0700" {
+				t.Errorf("mkdir mode = %q, want \"0700\"", r.mode)
+			}
+			if mkdirIdx < 0 {
+				mkdirIdx = i
+			}
+		}
+	}
+	if mkdirIdx < 0 {
+		t.Fatalf("destination directory was not pre-created: %+v", f.mkdirRequestsSeen())
+	}
+	puts := f.putRecords()
+	var protectIdx, contentIdx = -1, -1
+	for i, p := range puts {
+		if p.path != testDest {
+			continue
+		}
+		if !p.append && p.bodyLen == 0 && protectIdx < 0 {
+			protectIdx = i
+		}
+		if !p.append && p.bodyLen > 0 && contentIdx < 0 {
+			contentIdx = i
+		}
+	}
+	if protectIdx < 0 {
+		t.Fatalf("destination was not pre-created with an empty protected file: %+v", puts)
+	}
+	if contentIdx < 0 {
+		t.Fatalf("no content put for the destination: %+v", puts)
+	}
+	if got := f.fileMode(testDest); got != 0o600 {
+		t.Errorf("final destination mode = %o, want 0600", got)
+	}
+	content, ok := f.getFile(testDest)
+	if !ok {
+		t.Fatal("destination file is missing after the run")
+	}
+	if string(content) != testCompose {
+		t.Errorf("destination content = %q, want the desired bytes", content)
+	}
+}
