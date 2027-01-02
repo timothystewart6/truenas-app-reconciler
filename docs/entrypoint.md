@@ -24,7 +24,7 @@ truenas-app-reconciler -apps-dir DIR -destination-root ROOT \
 | --- | --- |
 | `-app` | TrueNAS app name to reconcile (required). |
 | `-path` | Absolute dataset path of the managed Compose file (required). |
-| `-compose` | Local path of the desired Compose file (required). The bytes are used verbatim, so native include references and interpolation are preserved. |
+| `-compose` | Local path of the desired Compose file (required). Variable references are resolved at invocation time (see [Deployment-time variable injection](#deployment-time-variable-injection)); everything else is preserved verbatim, so native include references and comments survive to the target. |
 | `-managed-file` | Additionally managed non-secret file as `DEST=SOURCE`, where DEST is an absolute dataset path and SOURCE a local file. Repeatable. Only declared files are ever written. |
 | `-allowed-root` | Optional dataset root every managed path must live under. Single-app mode only. |
 | `-apps-dir` | Batch mode: directory of per-app desired Compose files, one `<name>/compose.yaml` per app. Required with `-destination-root`. |
@@ -40,11 +40,11 @@ Batch mode reconciles every app under `-apps-dir` in one invocation for one True
 
 ### Discovery
 
-Discovery is fully offline and reads exactly one level: every `<apps-dir>/<name>/compose.yaml` becomes app `<name>` with destination `<destination-root>/<name>/compose.yaml`, in sorted app-name order. The desired bytes are preserved verbatim, including comments, dollar signs, and line endings. Stray files at the top level and directories without a `compose.yaml` are ignored.
+Discovery is fully offline and reads exactly one level: every `<apps-dir>/<name>/compose.yaml` becomes app `<name>` with destination `<destination-root>/<name>/compose.yaml`, in sorted app-name order. Each desired document is rendered with deployment-time variable injection (see below) before validation; comments and line endings survive to the target, and the rendered form is what gets stored and digested. Stray files at the top level and directories without a `compose.yaml` are ignored.
 
 Unsafe or incomplete input aborts the whole run before any TrueNAS call (exit 2): relative paths, an unreadable scan, a symlinked app directory or compose file, a non-regular file, duplicate destinations, or zero candidate directories.
 
-Per-app input problems reject only that app and keep its last good file on the target, while the rest of the scan continues (each rejection is reported on stderr and the run exits 1 because the app is outstanding): an invalid app name, an empty or whitespace-only file, malformed YAML, a non-mapping top level, or a missing or non-mapping `services` key. Malformed-YAML messages are generic and never quote file content.
+Per-app input problems reject only that app and keep its last good file on the target, while the rest of the scan continues (each rejection is reported on stderr and the run exits 1 because the app is outstanding): an invalid app name, an empty or whitespace-only file, malformed YAML, a non-mapping top level, a missing or non-mapping `services` key, or an invalid variable expression. Malformed-YAML messages are generic and never quote file content, and render errors never carry resolved values.
 
 ### Run
 
@@ -54,7 +54,7 @@ After discovery and optional locks, the invocation creates one `truenas.Client` 
 
 ### Output
 
-The batch prints one line per app that was applied, deferred, failed, rejected, or never attempted, and one final summary line: `batch: N apps in <elapsed>: <converged> converged, <applied> applied, <deferred> deferred, <rejected> rejected, <failed> failed, <not attempted> not attempted`. Converged apps are counted in the summary and never logged individually, so a steady-state batch stays quiet. No line includes file content or credentials.
+The batch prints one line per app that was applied, deferred, failed, rejected, or never attempted, and one final summary line: `batch: N apps in <elapsed>: <converged> converged, <applied> applied, <deferred> deferred, <rejected> rejected, <failed> failed, <not attempted> not attempted`. Converged apps are counted in the summary and never logged individually, so a steady-state batch stays quiet. No line includes file content, credentials, or resolved variable values.
 
 ## Connection settings
 
@@ -68,6 +68,26 @@ Credentials are injected at runtime through the environment and are never accept
 | `TRUENAS_TRANSFER_API_KEY` | Optional FULL_ADMIN transfer identity key. Defaults to the app key, which only works if that identity is FULL_ADMIN. |
 | `TRUENAS_TRANSFER_USERNAME` | Optional transfer account. Defaults to `TRUENAS_USERNAME`. |
 | `TRUENAS_API_VERSION` | Optional pinned API version, for example `25.10.5`. Defaults to `current`. |
+
+## Deployment-time variable injection
+
+The desired Compose file may reference environment variables with Docker Compose interpolation. The command resolves every reference from the process environment at invocation time and stores the rendered form. Managed files (`-managed-file`) are managed verbatim and never interpolated, matching Compose `env_file` content semantics.
+
+| Form | Behavior |
+| --- | --- |
+| `$VAR`, `${VAR}` | The resolved value. An unset variable resolves to the empty value and prints one warning naming it on stderr. |
+| `${VAR:-word}`, `${VAR-word}` | `word` when unset; `:-` also substitutes when the variable is set to the empty value, `-` does not. |
+| `${VAR:?msg}`, `${VAR?msg}` | The resolved value, or exit 2 before any TrueNAS call. `:?` also errors when the variable is set to the empty value, `?` does not. `msg` is document-authored guidance and may appear in the error. |
+| `${VAR:+word}`, `${VAR+word}` | `word` when set (and non-empty for `:+`), otherwise empty. |
+| `$$` | A literal `$`. |
+
+Resolution is single pass. Resolved values are never rescanned, so a value containing `$VAR` or `${OTHER}` stays literal text, and a nested `${...}` inside a default, alternative, or required word is rejected with a clear error instead of diverging from Compose's nesting rules.
+
+Because TrueNAS re-parses the stored Compose file with docker compose on every up and redeploy, every dollar sign in the rendered output is doubled. Deploy-time interpolation is then an exact identity: the running containers see exactly the resolved values regardless of the target's own environment or `.env` file. The dataset file is the rendered form, not the authored form, and the recorded revision is the digest of the rendered bytes. The first run after the upgrade re-applies any document whose rendered form differs from the stored bytes through the ordinary change path, then later runs are stable no-ops.
+
+The reconciler's own connection variables (`TRUENAS_URL`, `TRUENAS_USERNAME`, `TRUENAS_API_KEY`, `TRUENAS_TRANSFER_API_KEY`, `TRUENAS_TRANSFER_USERNAME`, `TRUENAS_API_VERSION`) are reserved. Referencing one from a Compose document exits 2 before any TrueNAS call, so a credential can never be interpolated into a stored file. In batch mode a render failure rejects only that app, keeping its last good file, while the rest of the batch continues.
+
+The resolved values of referenced variables join the credentials in the redaction set, so an upstream error that echoed one cannot leak it into outcome output.
 
 ## External revision marker
 
@@ -83,8 +103,10 @@ Success prints a human-readable outcome on stdout: `converged ... no changes` fo
 | --- | --- |
 | 0 | The target (or in batch mode every discovered app) is verified converged or applied, or a `-maintenance-pause` run reported its pause without changing anything. |
 | 1 | The reconcile failed against TrueNAS, an app was deferred, rejected, failed, or never attempted, or the run was cancelled (SIGINT or SIGTERM). The applied state was not claimed and a later invocation recovers through the durable pending claim. |
-| 2 | The invocation was invalid: bad flags, missing configuration, an unreadable local input file, unsafe or incomplete batch input, a lock directory that cannot host lock files, or a target rejected by library validation, before any TrueNAS call. |
+| 2 | The invocation was invalid: bad flags, missing configuration, an unreadable local input file, unsafe or incomplete batch input, a missing required variable, a reserved variable reference, or a malformed variable expression in a desired Compose file, a lock directory that cannot host lock files, or a target rejected by library validation, before any TrueNAS call. |
 
 ## Secret handling
 
-The command never reads or writes secret values. Credential values are redacted from every error message before it is printed, so even an upstream error that echoed a credential cannot leak it into operator output. Nothing on stdout or stderr includes file content. The command never logs credentials and never accepts them as flags, so they cannot leak through process arguments.
+Credential values and resolved deployment-time variable values are redacted from every error message before it is printed, so even an upstream error that echoed one cannot leak it into operator output. Nothing on stdout or stderr includes file content. The command never logs credentials and never accepts them as flags, so they cannot leak through process arguments.
+
+Deployment-time injection has an honest persistence boundary. The rendered Compose file, including resolved variable values, is stored in plaintext in the app dataset through the transfer identity, and dataset permissions are the boundary protecting it. The apply-state sidecar keeps only the digest of the rendered bytes, never the content. Treat any variable interpolated into a Compose file as dataset-visible configuration. Values that must never land on disk belong in externally managed secret files delivered by the operator's own mechanism and signaled through the external revision marker above.

@@ -15,7 +15,7 @@ func TestRunMaintenancePauseMakesNoChanges(t *testing.T) {
 	var stdout, stderr strings.Builder
 
 	code := run(context.Background(), &stdout, &stderr,
-		append(baseArgs(composePath), "-maintenance-pause"), testEnv(f, "test-api-key"))
+		append(baseArgs(composePath), "-maintenance-pause"), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -39,7 +39,7 @@ func TestRunMaintenancePauseInvalidInvocationStillExitsUsage(t *testing.T) {
 	// -app is missing, so invocation validation must fail before the pause
 	// short-circuit or any TrueNAS call.
 	code := run(context.Background(), &stdout, &stderr,
-		[]string{"-path", testDest, "-compose", "/dev/null", "-maintenance-pause"}, testEnv(f, "test-api-key"))
+		[]string{"-path", testDest, "-compose", "/dev/null", "-maintenance-pause"}, testEnv(f, "test-api-key"), nil)
 	if code != exitUsage {
 		t.Fatalf("exit code = %d, want %d; stderr: %s", code, exitUsage, stderr.String())
 	}
@@ -52,7 +52,7 @@ func TestRunMaintenancePauseWithoutEnvExitsUsage(t *testing.T) {
 	var stdout, stderr strings.Builder
 	code := run(context.Background(), &stdout, &stderr,
 		[]string{"-app", testApp, "-path", testDest, "-compose", "/dev/null", "-maintenance-pause"},
-		func(string) string { return "" })
+		func(string) string { return "" }, nil)
 	if code != exitUsage {
 		t.Fatalf("exit code = %d, want %d; stderr: %s", code, exitUsage, stderr.String())
 	}

@@ -29,16 +29,16 @@ func writeAppDir(t *testing.T, appsDir, name, content string) string {
 	return path
 }
 
-func TestDiscoverSortedTargetsAndExactBytes(t *testing.T) {
+func TestDiscoverSortedTargetsAndRenderedBytes(t *testing.T) {
 	appsDir := t.TempDir()
 	// Written out of order on purpose: discovery must sort by app name.
 	writeAppDir(t, appsDir, "peanut", peanutCompose)
 	writeAppDir(t, appsDir, "plex", plexCompose)
-	// A literal ${VAR} and comments must survive byte for byte.
-	withVars := "services:\n  web:\n    # a comment\n    image: nginx:${TAG}\n"
-	writeAppDir(t, appsDir, "web", withVars)
+	// Comments survive byte for byte and a variable reference is rendered
+	// from the supplied environment at this offline boundary.
+	writeAppDir(t, appsDir, "web", "services:\n  web:\n    # a comment\n    image: nginx:${TAG}\n")
 
-	disc, err := Discover(appsDir, testDestRoot)
+	disc, err := Discover(appsDir, testDestRoot, map[string]string{"TAG": "3.19"}, nil)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -58,8 +58,103 @@ func TestDiscoverSortedTargetsAndExactBytes(t *testing.T) {
 			t.Errorf("targets[%d].Path = %q, want %q", i, disc.Targets[i].Target.Path, wantPath)
 		}
 	}
-	if got := string(disc.Targets[2].Desired); got != withVars {
-		t.Errorf("desired bytes not preserved exactly: %q", got)
+	wantWeb := "services:\n  web:\n    # a comment\n    image: nginx:3.19\n"
+	if got := string(disc.Targets[2].Desired); got != wantWeb {
+		t.Errorf("desired bytes = %q, want rendered %q", got, wantWeb)
+	}
+	if len(disc.ReferencedVars) != 1 || disc.ReferencedVars[0] != "TAG" {
+		t.Errorf("ReferencedVars = %v, want [TAG]", disc.ReferencedVars)
+	}
+	if len(disc.Warnings) != 0 {
+		t.Errorf("warnings = %v, want none", disc.Warnings)
+	}
+}
+
+func TestDiscoverUnsetVariableWarnsAndBlanks(t *testing.T) {
+	appsDir := t.TempDir()
+	writeAppDir(t, appsDir, "web", "services:\n  web:\n    image: \"nginx:${TAG}\"\n")
+	disc, err := Discover(appsDir, testDestRoot, nil, nil)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(disc.Targets) != 1 {
+		t.Fatalf("targets = %+v, want one app", disc.Targets)
+	}
+	if got := string(disc.Targets[0].Desired); got != "services:\n  web:\n    image: \"nginx:\"\n" {
+		t.Errorf("desired bytes = %q, want the unset variable blanked", got)
+	}
+	if len(disc.Warnings) != 1 || !strings.Contains(disc.Warnings[0], "web") || !strings.Contains(disc.Warnings[0], "TAG") {
+		t.Errorf("warnings = %v, want one app-qualified warning naming TAG", disc.Warnings)
+	}
+	if len(disc.ReferencedVars) != 1 || disc.ReferencedVars[0] != "TAG" {
+		t.Errorf("ReferencedVars = %v, want [TAG]", disc.ReferencedVars)
+	}
+}
+
+func TestDiscoverEscapesDollarInResolvedValue(t *testing.T) {
+	appsDir := t.TempDir()
+	writeAppDir(t, appsDir, "web", "services:\n  web:\n    env: PASS=${PASS}\n")
+	disc, err := Discover(appsDir, testDestRoot, map[string]string{"PASS": "p@ss$w0rd"}, nil)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	got := string(disc.Targets[0].Desired)
+	if !strings.Contains(got, "PASS=p@ss$$w0rd") {
+		t.Errorf("desired bytes = %q, want the resolved dollar escaped", got)
+	}
+}
+
+func TestDiscoverReservedVariableRejectsOnlyThatApp(t *testing.T) {
+	appsDir := t.TempDir()
+	writeAppDir(t, appsDir, "plex", plexCompose)
+	writeAppDir(t, appsDir, "sneaky", "services:\n  web:\n    key: ${TRUENAS_API_KEY}\n")
+	disc, err := Discover(appsDir, testDestRoot, map[string]string{"TRUENAS_API_KEY": "secret-value"}, map[string]bool{"TRUENAS_API_KEY": true})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(disc.Targets) != 1 || disc.Targets[0].Target.AppName != "plex" {
+		t.Errorf("targets = %+v, want only plex", disc.Targets)
+	}
+	if len(disc.Rejected) != 1 || disc.Rejected[0].Name != "sneaky" {
+		t.Fatalf("rejected = %+v, want sneaky", disc.Rejected)
+	}
+	if strings.Contains(disc.Rejected[0].Err.Error(), "secret-value") {
+		t.Errorf("rejection error leaks the reserved value: %v", disc.Rejected[0].Err)
+	}
+	if !strings.Contains(disc.Rejected[0].Err.Error(), "last good file") {
+		t.Errorf("rejection error = %v, want the keep-last-good-file disposition", disc.Rejected[0].Err)
+	}
+}
+
+func TestDiscoverMissingRequiredVariableRejectsOnlyThatApp(t *testing.T) {
+	appsDir := t.TempDir()
+	writeAppDir(t, appsDir, "plex", plexCompose)
+	writeAppDir(t, appsDir, "kometa", "services:\n  kometa:\n    token: ${KOMETA_TOKEN:?provide it}\n")
+	disc, err := Discover(appsDir, testDestRoot, nil, nil)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(disc.Targets) != 1 || disc.Targets[0].Target.AppName != "plex" {
+		t.Errorf("targets = %+v, want only plex", disc.Targets)
+	}
+	if len(disc.Rejected) != 1 || disc.Rejected[0].Name != "kometa" {
+		t.Fatalf("rejected = %+v, want kometa", disc.Rejected)
+	}
+	if !strings.Contains(disc.Rejected[0].Err.Error(), "KOMETA_TOKEN") {
+		t.Errorf("rejection error = %v, want it to name the missing variable", disc.Rejected[0].Err)
+	}
+}
+
+func TestDiscoverReferencedVarsDedupedAcrossApps(t *testing.T) {
+	appsDir := t.TempDir()
+	writeAppDir(t, appsDir, "plex", "services:\n  plex:\n    token: ${SHARED}\n")
+	writeAppDir(t, appsDir, "kometa", "services:\n  kometa:\n    token: $SHARED\n    other: ${ONLY_KOMETA}\n")
+	disc, err := Discover(appsDir, testDestRoot, map[string]string{"SHARED": "s", "ONLY_KOMETA": "k"}, nil)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if got := strings.Join(disc.ReferencedVars, ","); got != "ONLY_KOMETA,SHARED" {
+		t.Errorf("ReferencedVars = %q, want sorted deduplicated ONLY_KOMETA,SHARED", got)
 	}
 }
 
@@ -67,7 +162,7 @@ func TestDiscoverCRLFAndUnicodePreserved(t *testing.T) {
 	appsDir := t.TempDir()
 	content := "services:\r\n  web:\r\n    image: nginx:alpine\r\n"
 	writeAppDir(t, appsDir, "web", content)
-	disc, err := Discover(appsDir, testDestRoot)
+	disc, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -87,7 +182,7 @@ func TestDiscoverIgnoresNonAppEntries(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(appsDir, "not-an-app"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	disc, err := Discover(appsDir, testDestRoot)
+	disc, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -103,7 +198,7 @@ func TestDiscoverRejectsSymlinkedAppDir(t *testing.T) {
 	if err := os.Symlink(filepath.Join(real, "plex"), filepath.Join(appsDir, "plex")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	_, err := Discover(appsDir, testDestRoot)
+	_, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("Discover error = %v, want a symlink rejection", err)
 	}
@@ -121,7 +216,7 @@ func TestDiscoverRejectsSymlinkedComposeFile(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(appsDir, "plex", "compose.yaml")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	_, err := Discover(appsDir, testDestRoot)
+	_, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "symlink") {
 		t.Fatalf("Discover error = %v, want a symlink rejection", err)
 	}
@@ -135,7 +230,7 @@ func TestDiscoverRejectsNonRegularComposeFile(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(appsDir, "plex", "compose.yaml"), 0o644); err != nil {
 		t.Skipf("fifo unavailable: %v", err)
 	}
-	_, err := Discover(appsDir, testDestRoot)
+	_, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Fatalf("Discover error = %v, want a non-regular file rejection", err)
 	}
@@ -143,7 +238,7 @@ func TestDiscoverRejectsNonRegularComposeFile(t *testing.T) {
 
 func TestDiscoverRejectsEmptyDiscovery(t *testing.T) {
 	appsDir := t.TempDir()
-	_, err := Discover(appsDir, testDestRoot)
+	_, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "no apps discovered") {
 		t.Fatalf("Discover error = %v, want an empty-discovery rejection", err)
 	}
@@ -152,10 +247,10 @@ func TestDiscoverRejectsEmptyDiscovery(t *testing.T) {
 func TestDiscoverRejectsRelativeRoots(t *testing.T) {
 	appsDir := t.TempDir()
 	writeAppDir(t, appsDir, "plex", plexCompose)
-	if _, err := Discover("relative", testDestRoot); err == nil {
+	if _, err := Discover("relative", testDestRoot, nil, nil); err == nil {
 		t.Error("relative apps-dir accepted, want rejection")
 	}
-	if _, err := Discover(appsDir, "relative"); err == nil {
+	if _, err := Discover(appsDir, "relative", nil, nil); err == nil {
 		t.Error("relative destination-root accepted, want rejection")
 	}
 }
@@ -165,7 +260,7 @@ func TestDiscoverRejectsUnreadableAppsDir(t *testing.T) {
 	if err := os.WriteFile(appsDir, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Discover(appsDir, testDestRoot); err == nil {
+	if _, err := Discover(appsDir, testDestRoot, nil, nil); err == nil {
 		t.Error("apps-dir that is not a directory accepted, want rejection")
 	}
 }
@@ -174,7 +269,7 @@ func TestDiscoverRejectsInvalidAppNamePerApp(t *testing.T) {
 	appsDir := t.TempDir()
 	writeAppDir(t, appsDir, "plex", plexCompose)
 	writeAppDir(t, appsDir, "Bad_Name", plexCompose)
-	disc, err := Discover(appsDir, testDestRoot)
+	disc, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -190,7 +285,7 @@ func TestDiscoverRejectsEmptyComposePerApp(t *testing.T) {
 	appsDir := t.TempDir()
 	writeAppDir(t, appsDir, "plex", plexCompose)
 	writeAppDir(t, appsDir, "empty", "   \n\n")
-	disc, err := Discover(appsDir, testDestRoot)
+	disc, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -209,7 +304,7 @@ func TestDiscoverRejectsMalformedYAMLPerAppWithoutLeakingContent(t *testing.T) {
 	// error must never quote it.
 	secret := "TOKEN-SECRET-VALUE"
 	writeAppDir(t, appsDir, "broken", "services:\n  web:\n    image: \"unterminated\n")
-	disc, err := Discover(appsDir, testDestRoot)
+	disc, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -228,7 +323,7 @@ func TestDiscoverRejectsComposeWithoutServicesPerApp(t *testing.T) {
 	appsDir := t.TempDir()
 	writeAppDir(t, appsDir, "plex", plexCompose)
 	writeAppDir(t, appsDir, "nosvc", "networks:\n  default:\n    driver: bridge\n")
-	disc, err := Discover(appsDir, testDestRoot)
+	disc, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}
@@ -244,7 +339,7 @@ func TestDiscoverAcceptsYAMLOutsideDriftSubset(t *testing.T) {
 	appsDir := t.TempDir()
 	content := "x-base: &base\n  restart: unless-stopped\nservices:\n  web:\n    <<: *base\n    image: nginx:alpine\n"
 	writeAppDir(t, appsDir, "web", content)
-	disc, err := Discover(appsDir, testDestRoot)
+	disc, err := Discover(appsDir, testDestRoot, nil, nil)
 	if err != nil {
 		t.Fatalf("Discover: %v", err)
 	}

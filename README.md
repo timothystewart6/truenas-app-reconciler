@@ -20,7 +20,7 @@ Git owns desired configuration, Doco CD owns scheduling and deployment of the he
 - Restore missing or modified Compose files, create missing apps, and redeploy changed or drifted workloads.
 - Make retries safe, verify job completion, avoid overlapping mutations, and report failures accurately.
 - Ship a minimal non-root container with TLS verification, injected credentials, and a maintenance pause option.
-- Reconcile non-secret configuration and respond to externally managed secret changes without handling secret delivery.
+- Reconcile configuration and respond to externally managed secret changes without handling secret delivery, including deployment-time variable injection resolved from the environment and rendered into the desired Compose file.
 - Never automatically delete apps or data, or modify unmanaged resources.
 
 The TrueNAS API client, the one-shot reconciliation library, the one-shot executable, and the minimal non-root container are implemented and tested against the versioned API contract. See the [API contract](docs/contract.md) for verified behavior and limitations, the [architecture](docs/architecture.md) for the reconciliation behavior and the delivery protocol for externally managed revisions, the [invocation contract](docs/entrypoint.md) for the executable, the [packaging guide](docs/packaging.md) for the container, and the [Doco CD mapping](docs/dococd.md) for the per-app scheduling on Git changes and on a schedule.

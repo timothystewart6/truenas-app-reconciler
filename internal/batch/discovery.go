@@ -15,8 +15,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
+	"github.com/timothystewart6/truenas-app-reconciler/internal/interp"
 	"github.com/timothystewart6/truenas-app-reconciler/internal/reconcile"
 	"gopkg.in/yaml.v3"
 )
@@ -27,8 +29,8 @@ import (
 const composeFileName = "compose.yaml"
 
 // DiscoveredTarget is one managed app discovered offline: the validated
-// reconcile target plus its desired Compose bytes, preserved exactly as read
-// so dollar signs, comments, and line endings survive to the target.
+// reconcile target plus its desired Compose bytes in rendered form, so
+// comments, line endings, and resolved variable values survive to the target.
 type DiscoveredTarget struct {
 	Target  reconcile.Target
 	Desired []byte
@@ -44,25 +46,34 @@ type RejectedApp struct {
 
 // Discovery is the offline result of scanning the desired directory. Targets
 // are in sorted app-name order; Rejected lists the per-app input rejections,
-// also in sorted order.
+// also in sorted order. Warnings carries one app-qualified line per unset
+// variable reference met while rendering, and ReferencedVars lists every
+// variable name any accepted app referenced, sorted and deduplicated, so the
+// caller can redact resolved values from outcome output.
 type Discovery struct {
-	Targets  []DiscoveredTarget
-	Rejected []RejectedApp
+	Targets        []DiscoveredTarget
+	Rejected       []RejectedApp
+	Warnings       []string
+	ReferencedVars []string
 }
 
 // Discover scans appsDir one level deep and maps every
 // <apps-dir>/<name>/compose.yaml to the app name and the destination
-// <dest-root>/<name>/compose.yaml. It is fully offline: no TrueNAS call is
-// made and no file is written.
+// <dest-root>/<name>/compose.yaml, rendering deployment-time variable
+// references in each desired Compose document against env before validation.
+// reserved names the variables no document may reference. It is fully
+// offline: no TrueNAS call is made and no file is written.
 //
 // The scan fails as a whole, before any mutation, on unsafe or incomplete
 // input: a relative or unreadable apps-dir, a symlinked app directory or
 // Compose file, a non-regular Compose file, duplicate destinations, or an
 // empty discovery. Per-app input problems (an invalid app name, an empty or
-// malformed desired Compose document) reject only that app into Rejected and
-// the scan continues, so one bad app never blocks the other 59.
-func Discover(appsDir, destRoot string) (Discovery, error) {
+// malformed desired Compose document, an invalid variable expression) reject
+// only that app into Rejected, keeping its last good file, and the scan
+// continues, so one bad app never blocks the other 59.
+func Discover(appsDir, destRoot string, env map[string]string, reserved map[string]bool) (Discovery, error) {
 	var disc Discovery
+	var referenced []string
 	appsDir = filepath.Clean(appsDir)
 	destRoot = filepath.Clean(destRoot)
 	if !filepath.IsAbs(appsDir) {
@@ -108,6 +119,18 @@ func Discover(appsDir, destRoot string) (Discovery, error) {
 		if err != nil {
 			return disc, fmt.Errorf("batch: read %q: %w", composeLocal, err)
 		}
+		// Deployment-time variable injection happens at this offline boundary:
+		// the rendered, deploy-stable bytes are what gets validated, uploaded,
+		// and digested. An invalid expression rejects only this app.
+		rendered, err := interp.Render(desired, env, reserved)
+		if err != nil {
+			disc.Rejected = append(disc.Rejected, RejectedApp{Name: name, Err: fmt.Errorf("batch: app %q: %w; keeping its last good file and skipping it", name, err)})
+			continue
+		}
+		for _, w := range rendered.Warnings {
+			disc.Warnings = append(disc.Warnings, fmt.Sprintf("app %q: %s", name, w))
+		}
+		referenced = append(referenced, rendered.Referenced...)
 		target := reconcile.Target{
 			AppName: name,
 			Path:    filepath.Join(destRoot, name, composeFileName),
@@ -118,7 +141,7 @@ func Discover(appsDir, destRoot string) (Discovery, error) {
 			disc.Rejected = append(disc.Rejected, RejectedApp{Name: name, Err: err})
 			continue
 		}
-		if err := validateDesiredCompose(name, desired); err != nil {
+		if err := validateDesiredCompose(name, rendered.Rendered); err != nil {
 			disc.Rejected = append(disc.Rejected, RejectedApp{Name: name, Err: err})
 			continue
 		}
@@ -126,10 +149,18 @@ func Discover(appsDir, destRoot string) (Discovery, error) {
 			return disc, fmt.Errorf("batch: apps %q and %q map to the same destination %q", other, name, target.Path)
 		}
 		seenDest[target.Path] = name
-		disc.Targets = append(disc.Targets, DiscoveredTarget{Target: target, Desired: desired})
+		disc.Targets = append(disc.Targets, DiscoveredTarget{Target: target, Desired: rendered.Rendered})
 	}
 	if candidates == 0 {
 		return disc, fmt.Errorf("batch: no apps discovered under %q; an empty desired directory never matches the managed inventory", appsDir)
+	}
+	sort.Strings(referenced)
+	seen := map[string]bool{}
+	for _, name := range referenced {
+		if !seen[name] {
+			seen[name] = true
+			disc.ReferencedVars = append(disc.ReferencedVars, name)
+		}
 	}
 	return disc, nil
 }

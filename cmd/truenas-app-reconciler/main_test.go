@@ -62,7 +62,7 @@ func TestRunConvergedNoOp(t *testing.T) {
 	composePath := writeCompose(t, testCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -84,7 +84,7 @@ func TestRunAppliedFileDrift(t *testing.T) {
 	composePath := writeCompose(t, testCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -108,7 +108,7 @@ func TestRunCreatesMissingApp(t *testing.T) {
 	composePath := writeCompose(t, testCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -129,7 +129,7 @@ func TestRunManagedFileRestore(t *testing.T) {
 	var stdout, stderr strings.Builder
 	args := append(baseArgs(composePath), "-managed-file", testEnvDest+"="+envSource)
 
-	code := run(context.Background(), &stdout, &stderr, args, testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, args, testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -155,7 +155,7 @@ func TestRunExternalRevisionMarkerLifecycle(t *testing.T) {
 	}
 	var stdout, stderr strings.Builder
 	args := append(baseArgs(composePath), "-external-revision-marker", markerPath)
-	code := run(context.Background(), &stdout, &stderr, args, env)
+	code := run(context.Background(), &stdout, &stderr, args, env, nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -182,7 +182,7 @@ func TestRunExternalRevisionMarkerLifecycle(t *testing.T) {
 	// recorded as applied.
 	stdout.Reset()
 	stderr.Reset()
-	code = run(context.Background(), &stdout, &stderr, args, env)
+	code = run(context.Background(), &stdout, &stderr, args, env, nil)
 	if code != exitOK || !strings.Contains(stdout.String(), "no changes") {
 		t.Fatalf("repeat run: code = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
 	}
@@ -196,7 +196,7 @@ func TestRunExternalRevisionMarkerLifecycle(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	code = run(context.Background(), &stdout, &stderr, args, env)
+	code = run(context.Background(), &stdout, &stderr, args, env, nil)
 	if code != exitOK || !strings.Contains(stdout.String(), "no changes") {
 		t.Fatalf("empty marker run: code = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
 	}
@@ -207,7 +207,7 @@ func TestRunExternalRevisionMarkerLifecycle(t *testing.T) {
 	}
 	stdout.Reset()
 	stderr.Reset()
-	code = run(context.Background(), &stdout, &stderr, args, env)
+	code = run(context.Background(), &stdout, &stderr, args, env, nil)
 	if code != exitOK || !strings.Contains(stdout.String(), "no changes") {
 		t.Fatalf("absent marker run: code = %d, stdout = %q, stderr = %q", code, stdout.String(), stderr.String())
 	}
@@ -225,7 +225,7 @@ func TestRunFailureExitsNonzeroWithSanitizedStderr(t *testing.T) {
 	composePath := writeCompose(t, testCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key-123"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key-123"), nil)
 	if code != exitFailed {
 		t.Fatalf("exit code = %d, want 1; stdout: %s", code, stdout.String())
 	}
@@ -252,7 +252,7 @@ func TestRunRedeployJobFailureExitsNonzero(t *testing.T) {
 	composePath := writeCompose(t, testCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitFailed {
 		t.Fatalf("exit code = %d, want 1; stdout: %s", code, stdout.String())
 	}
@@ -270,7 +270,7 @@ func TestRunCancellationExitsNonzero(t *testing.T) {
 	cancel()
 	var stdout, stderr strings.Builder
 
-	code := run(ctx, &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(ctx, &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitFailed {
 		t.Fatalf("exit code = %d, want 1; stdout: %s", code, stdout.String())
 	}
@@ -290,7 +290,7 @@ func TestRunUsageErrors(t *testing.T) {
 	var stdout, stderr strings.Builder
 
 	// Missing required flags.
-	code := run(context.Background(), &stdout, &stderr, []string{"-app", testApp}, env)
+	code := run(context.Background(), &stdout, &stderr, []string{"-app", testApp}, env, nil)
 	if code != exitUsage {
 		t.Errorf("missing required flags: exit code = %d, want 2", code)
 	}
@@ -298,7 +298,7 @@ func TestRunUsageErrors(t *testing.T) {
 	// Missing connection environment.
 	stdout.Reset()
 	stderr.Reset()
-	code = run(context.Background(), &stdout, &stderr, baseArgs(composePath), func(string) string { return "" })
+	code = run(context.Background(), &stdout, &stderr, baseArgs(composePath), func(string) string { return "" }, nil)
 	if code != exitUsage {
 		t.Errorf("missing env: exit code = %d, want 2", code)
 	}
@@ -309,7 +309,7 @@ func TestRunUsageErrors(t *testing.T) {
 	// Unreadable desired Compose file.
 	stdout.Reset()
 	stderr.Reset()
-	code = run(context.Background(), &stdout, &stderr, []string{"-app", testApp, "-path", testDest, "-compose", "/nonexistent/compose.yml"}, env)
+	code = run(context.Background(), &stdout, &stderr, []string{"-app", testApp, "-path", testDest, "-compose", "/nonexistent/compose.yml"}, env, nil)
 	if code != exitUsage {
 		t.Errorf("unreadable compose: exit code = %d, want 2", code)
 	}
@@ -317,7 +317,7 @@ func TestRunUsageErrors(t *testing.T) {
 	// Malformed managed-file declaration.
 	stdout.Reset()
 	stderr.Reset()
-	code = run(context.Background(), &stdout, &stderr, append(baseArgs(composePath), "-managed-file", "no-equals-sign"), env)
+	code = run(context.Background(), &stdout, &stderr, append(baseArgs(composePath), "-managed-file", "no-equals-sign"), env, nil)
 	if code != exitUsage {
 		t.Errorf("malformed managed-file: exit code = %d, want 2", code)
 	}
@@ -422,7 +422,7 @@ func TestRunInvalidTargetExitsUsageWithoutAPICall(t *testing.T) {
 	for _, args := range cases {
 		stdout.Reset()
 		stderr.Reset()
-		code := run(context.Background(), &stdout, &stderr, args, env)
+		code := run(context.Background(), &stdout, &stderr, args, env, nil)
 		if code != exitUsage {
 			t.Errorf("args %v: exit code = %d, want 2; stderr: %s", args, code, stderr.String())
 			continue
@@ -450,7 +450,7 @@ func TestRunDownloadTokenStaysOutOfStderr(t *testing.T) {
 	composePath := writeCompose(t, testCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitFailed {
 		t.Fatalf("exit code = %d, want 1; stdout: %s", code, stdout.String())
 	}
@@ -485,7 +485,7 @@ func TestRunRuntimeConvergedContainersNoOp(t *testing.T) {
 	composePath := writeCompose(t, replicaCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -508,7 +508,7 @@ func TestRunRuntimeDriftRepair(t *testing.T) {
 	composePath := writeCompose(t, replicaCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -530,7 +530,7 @@ func TestRunNoOpShowsFinalState(t *testing.T) {
 	composePath := writeCompose(t, testCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -548,7 +548,7 @@ func TestRunNoOpDisclosesSkippedRuntimeCheck(t *testing.T) {
 	composePath := writeCompose(t, testCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -572,7 +572,7 @@ func TestRunCrashedUnjudgedFailsClosed(t *testing.T) {
 	composePath := writeCompose(t, testCompose)
 	var stdout, stderr strings.Builder
 
-	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), nil)
 	if code != exitFailed {
 		t.Fatalf("exit code = %d, want %d; stdout: %s", code, exitFailed, stdout.String())
 	}
