@@ -441,15 +441,20 @@ func TestRunCancellationStopsIssuingWork(t *testing.T) {
 		names = append(names, fmt.Sprintf("app%02d", i))
 	}
 	disc := discoveryFor(names...)
-	// The first app's write dispatch blocks until the context is cancelled,
-	// so the test controls exactly when cancellation lands mid-run.
+	// A single reader processes apps one at a time, so only the first app's
+	// write dispatch is in flight when cancellation lands. Its write blocks
+	// until the context is cancelled, which is what makes the interruption
+	// deterministic: with the default four readers the other in-flight apps
+	// would race their own unblocked writes to completion, and the fake only
+	// honours the context for the blocked path. The bounded reader matches
+	// the interruption test and keeps the run stopped at exactly this app.
 	blocked := make(chan struct{})
 	f.blockWrites[targetFor(names[0]).Path] = blocked
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	var res Result
 	go func() {
-		r, err := Run(ctx, f, disc, reconcile.Options{}, Options{})
+		r, err := Run(ctx, f, disc, reconcile.Options{}, Options{Readers: 1})
 		res = r
 		done <- err
 	}()
