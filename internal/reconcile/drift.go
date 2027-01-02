@@ -518,13 +518,20 @@ func (p *driftParser) parseDeployReplicas(bodyIndent int) (int, bool, error) {
 	return count, set, nil
 }
 
-// parseReplicaCount accepts only a plain positive integer, so a quoted,
-// signed, expression, or anchored value is indeterminate rather than guessed.
+// parseReplicaCount accepts a plain positive integer, optionally wrapped in a
+// simple single- or double-quoted scalar with no escapes, because native Compose
+// coerces a quoted digits string to the replicas count, so a deployment-time
+// rendered replicas value stays drift-judgeable. A signed, fractional,
+// expression, anchored, or escaped value is indeterminate rather than guessed.
 func parseReplicaCount(value string) (int, error) {
-	if value == "" || strings.ContainsAny(value, "'\"+-eE. ") || !isAllDigits(value) {
+	inner, err := unquoteDriftScalar(value)
+	if err != nil {
+		return 0, err
+	}
+	if inner == "" || strings.ContainsAny(inner, "+-eE. ") || !isAllDigits(inner) {
 		return 0, fmt.Errorf("%w: replicas value %q", errDriftIndeterminate, value)
 	}
-	n, err := strconv.Atoi(value)
+	n, err := strconv.Atoi(inner)
 	if err != nil || n < 1 {
 		return 0, fmt.Errorf("%w: replicas value %q", errDriftIndeterminate, value)
 	}

@@ -46,7 +46,7 @@ func TestRunLockDirNamesLockFiles(t *testing.T) {
 	var stdout, stderr strings.Builder
 
 	code := run(context.Background(), &stdout, &stderr,
-		append(baseArgs(composePath), "-lock-dir", lockDir), testEnv(f, "test-api-key"))
+		append(baseArgs(composePath), "-lock-dir", lockDir), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -71,7 +71,7 @@ func TestRunLockDirBlocksWhileAnotherInvocationHoldsAppLock(t *testing.T) {
 	var stdout, stderr strings.Builder
 	go func() {
 		done <- run(context.Background(), &stdout, &stderr,
-			append(baseArgs(composePath), "-lock-dir", lockDir), testEnv(f, "test-api-key"))
+			append(baseArgs(composePath), "-lock-dir", lockDir), testEnv(f, "test-api-key"), nil)
 	}()
 
 	select {
@@ -108,7 +108,7 @@ func TestRunLockDirBlocksWhileAnotherInvocationHoldsSharedPathLock(t *testing.T)
 	go func() {
 		done <- run(context.Background(), &stdout, &stderr,
 			[]string{"-app", "otherapp", "-path", testDest, "-compose", composePath, "-lock-dir", lockDir},
-			testEnv(f, "test-api-key"))
+			testEnv(f, "test-api-key"), nil)
 	}()
 
 	select {
@@ -142,7 +142,7 @@ func TestRunLockDirCancellationWhileBlocked(t *testing.T) {
 	}()
 	var stdout, stderr strings.Builder
 	code := run(ctx, &stdout, &stderr,
-		append(baseArgs(composePath), "-lock-dir", lockDir), testEnv(f, "test-api-key"))
+		append(baseArgs(composePath), "-lock-dir", lockDir), testEnv(f, "test-api-key"), nil)
 	if code != exitFailed {
 		t.Fatalf("exit code = %d, want %d (cancelled); stderr: %s", code, exitFailed, stderr.String())
 	}
@@ -165,7 +165,7 @@ func TestRunLockDirUnusableExitsUsageBeforeAPICall(t *testing.T) {
 	}
 	var stdout, stderr strings.Builder
 	code := run(context.Background(), &stdout, &stderr,
-		append(baseArgs(composePath), "-lock-dir", filepath.Join(blocker, "locks")), testEnv(f, "test-api-key"))
+		append(baseArgs(composePath), "-lock-dir", filepath.Join(blocker, "locks")), testEnv(f, "test-api-key"), nil)
 	if code != exitUsage {
 		t.Fatalf("exit code = %d, want %d; stderr: %s", code, exitUsage, stderr.String())
 	}

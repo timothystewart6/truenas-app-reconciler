@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/timothystewart6/truenas-app-reconciler/internal/interp"
 	"github.com/timothystewart6/truenas-app-reconciler/internal/truenas"
 )
 
@@ -101,31 +102,69 @@ func TestParseExpectedServicesCRLF(t *testing.T) {
 
 func TestParseExpectedServicesIndeterminate(t *testing.T) {
 	cases := map[string]string{
-		"no services key":         "volumes:\n  data:\n",
-		"empty services block":    "services:\n",
-		"service without body":    "services:\n  web:\n",
-		"flow services mapping":   "services: {web: {image: nginx}}\n",
-		"anchor definition+alias": "x-base: &base\n  image: nginx\nservices:\n  web:\n    <<: *base\n",
-		"alias value":             "x-base: image\nservices:\n  web:\n    image: *x-base\n",
-		"merge key":               "services:\n  web:\n    <<: base\n    image: nginx\n",
-		"tag value":               "services:\n  web:\n    image: !reference nginx\n",
-		"tab indentation":         "services:\n\tweb:\n\t  image: nginx\n",
-		"document marker":         "---\nservices:\n  web:\n    image: nginx\n---\n",
-		"quoted replicas":         "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: \"2\"\n",
-		"zero replicas":           "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: 0\n",
-		"negative replicas":       "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: -1\n",
-		"expression replicas":     "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: 1+1\n",
-		"unbalanced flow":         "services:\n  web:\n    image: nginx\n    environment: {\n",
-		"unterminated quote":      "services:\n  web:\n    image: 'nginx\n",
-		"block scalar replicas":   "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: |\n        2\n",
-		"flow deploy":             "services:\n  web:\n    image: nginx\n    deploy: {replicas: 2}\n",
-		"profiles block scalar":   "services:\n  web:\n    image: nginx\n    profiles: |\n      debug\n",
-		"non-map line":            "services:\n  web:\n    image: nginx\n  just-a-scalar\n",
-		"service body inline":     "services:\n  web: {image: nginx}\n",
-		"profiles mapping item":   "services:\n  web:\n    image: nginx\n    profiles:\n      - name: debug\n",
+		"no services key":             "volumes:\n  data:\n",
+		"empty services block":        "services:\n",
+		"service without body":        "services:\n  web:\n",
+		"flow services mapping":       "services: {web: {image: nginx}}\n",
+		"anchor definition+alias":     "x-base: &base\n  image: nginx\nservices:\n  web:\n    <<: *base\n",
+		"alias value":                 "x-base: image\nservices:\n  web:\n    image: *x-base\n",
+		"merge key":                   "services:\n  web:\n    <<: base\n    image: nginx\n",
+		"tag value":                   "services:\n  web:\n    image: !reference nginx\n",
+		"tab indentation":             "services:\n\tweb:\n\t  image: nginx\n",
+		"document marker":             "---\nservices:\n  web:\n    image: nginx\n---\n",
+		"quoted non-numeric replicas": "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: \"two\"\n",
+		"quoted padded replicas":      "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: \" 2\"\n",
+		"zero replicas":               "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: 0\n",
+		"negative replicas":           "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: -1\n",
+		"expression replicas":         "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: 1+1\n",
+		"unbalanced flow":             "services:\n  web:\n    image: nginx\n    environment: {\n",
+		"unterminated quote":          "services:\n  web:\n    image: 'nginx\n",
+		"block scalar replicas":       "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: |\n        2\n",
+		"flow deploy":                 "services:\n  web:\n    image: nginx\n    deploy: {replicas: 2}\n",
+		"profiles block scalar":       "services:\n  web:\n    image: nginx\n    profiles: |\n      debug\n",
+		"non-map line":                "services:\n  web:\n    image: nginx\n  just-a-scalar\n",
+		"service body inline":         "services:\n  web: {image: nginx}\n",
+		"profiles mapping item":       "services:\n  web:\n    image: nginx\n    profiles:\n      - name: debug\n",
 	}
 	for name, doc := range cases {
 		t.Run(name, func(t *testing.T) { requireIndeterminate(t, doc) })
+	}
+}
+
+// TestParseExpectedServicesQuotedReplicas covers the drift side of the
+// deployment-time rendering boundary: a rendered replicas value stays a quoted
+// digits string, and native Compose coerces that string to the replicas count,
+// so the drift detector must judge the app instead of skipping the whole
+// runtime check.
+func TestParseExpectedServicesQuotedReplicas(t *testing.T) {
+	for _, value := range []string{`"2"`, `'2'`} {
+		doc := "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: " + value + "\n"
+		got, err := parseExpectedServices([]byte(doc))
+		if err != nil {
+			t.Fatalf("parseExpectedServices(%q): %v", doc, err)
+		}
+		if len(got) != 1 || got[0].name != "web" || got[0].replicas != 2 {
+			t.Errorf("parseExpectedServices(%q) = %+v, want one web service with 2 replicas", doc, got)
+		}
+	}
+}
+
+// TestRenderedReplicasRemainDriftJudgeable ties the deployment-time rendering
+// boundary to the drift detector: a document whose replicas count comes from a
+// supplied variable renders to a quoted digits string, and the rendered bytes
+// must still produce a judged expected set instead of an indeterminate skip.
+func TestRenderedReplicasRemainDriftJudgeable(t *testing.T) {
+	doc := "services:\n  web:\n    image: nginx\n    deploy:\n      replicas: ${REPLICAS}\n"
+	res, err := interp.Render([]byte(doc), map[string]string{"REPLICAS": "3"}, nil)
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	got, err := parseExpectedServices(res.Rendered)
+	if err != nil {
+		t.Fatalf("parseExpectedServices(%q): %v", res.Rendered, err)
+	}
+	if len(got) != 1 || got[0].name != "web" || got[0].replicas != 3 {
+		t.Errorf("parseExpectedServices(%q) = %+v, want one web service with 3 replicas", res.Rendered, got)
 	}
 }
 

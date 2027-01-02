@@ -42,7 +42,7 @@ func TestRunBatchCreatesMissingAppsThenConverges(t *testing.T) {
 		"plex":   "services:\n  plex:\n    image: plexinc/pms-docker:1.43.6.11212-fa660d0cd\n",
 	})
 	var stdout, stderr strings.Builder
-	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -59,7 +59,7 @@ func TestRunBatchCreatesMissingAppsThenConverges(t *testing.T) {
 	// A second unchanged run converges with zero writes and zero redeploys.
 	stdout.Reset()
 	stderr.Reset()
-	code = run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code = run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("second run exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}
@@ -76,7 +76,7 @@ func TestRunBatchSecondRunMakesNoUploads(t *testing.T) {
 	appsDir := batchAppsDir(t, map[string]string{
 		"plex": "services:\n  plex:\n    image: plexinc/pms-docker:1.43.6.11212-fa660d0cd\n",
 	})
-	if code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key")); code != exitOK {
+	if code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key"), nil); code != exitOK {
 		t.Fatalf("first run exit code = %d", code)
 	}
 	uploadsBefore := 0
@@ -85,7 +85,7 @@ func TestRunBatchSecondRunMakesNoUploads(t *testing.T) {
 			uploadsBefore++
 		}
 	}
-	run(context.Background(), &strings.Builder{}, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	run(context.Background(), &strings.Builder{}, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	uploadsAfter := 0
 	for _, c := range f.callLog() {
 		if c == "filesystem.put" {
@@ -97,19 +97,23 @@ func TestRunBatchSecondRunMakesNoUploads(t *testing.T) {
 	}
 }
 
-func TestRunBatchPreservesExactBytes(t *testing.T) {
+func TestRunBatchRendersVariablesAndPreservesLineEndings(t *testing.T) {
 	f := newFakeMiddleware(t)
-	content := "services:\r\n  web:\r\n    # literal dollars and comments\r\n    image: nginx:${TAG}\r\n"
-	appsDir := batchAppsDir(t, map[string]string{"web": content})
-	if code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key")); code != exitOK {
+	// Comments and CRLF line endings survive the render, and the variable
+	// reference resolves from the supplied process environment.
+	authored := "services:\r\n  web:\r\n    # a comment\r\n    image: nginx:${TAG}\r\n"
+	want := "services:\r\n  web:\r\n    # a comment\r\n    image: nginx:3.19\r\n"
+	appsDir := batchAppsDir(t, map[string]string{"web": authored})
+	environ := func() []string { return []string{"TAG=3.19"} }
+	if code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key"), environ); code != exitOK {
 		t.Fatalf("exit code = %d", code)
 	}
 	got, ok := f.getFile(batchDest("web"))
 	if !ok {
 		t.Fatal("destination file missing")
 	}
-	if string(got) != content {
-		t.Errorf("destination bytes = %q, want exact %q", string(got), content)
+	if string(got) != want {
+		t.Errorf("destination bytes = %q, want rendered %q", string(got), want)
 	}
 }
 
@@ -120,7 +124,7 @@ func TestRunBatchMalformedAppRejectedOthersSucceed(t *testing.T) {
 		"broken": "services:\n  web:\n    image: \"unterminated\n",
 	})
 	var stdout, stderr strings.Builder
-	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitFailed {
 		t.Errorf("exit code = %d, want 1 for a rejected app; stderr: %s", code, stderr.String())
 	}
@@ -151,7 +155,7 @@ func TestRunBatchMixedModesExitUsage(t *testing.T) {
 	f := newFakeMiddleware(t)
 	appsDir := batchAppsDir(t, map[string]string{"plex": "services:\n  plex:\n    image: plex:1.0.0\n"})
 	args := append(batchArgs(appsDir), "-app", "plex")
-	code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, args, testEnv(f, "test-api-key"))
+	code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, args, testEnv(f, "test-api-key"), nil)
 	if code != exitUsage {
 		t.Fatalf("exit code = %d, want 2 for a mixed invocation", code)
 	}
@@ -167,7 +171,7 @@ func TestRunBatchIncompleteFlagsExitUsage(t *testing.T) {
 		{"-apps-dir", appsDir},
 		{"-destination-root", batchDestRoot},
 	} {
-		code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, args, testEnv(f, "test-api-key"))
+		code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, args, testEnv(f, "test-api-key"), nil)
 		if code != exitUsage {
 			t.Fatalf("args %v exit code = %d, want 2", args, code)
 		}
@@ -181,7 +185,7 @@ func TestRunBatchAllowedRootInBatchModeExitUsage(t *testing.T) {
 	f := newFakeMiddleware(t)
 	appsDir := batchAppsDir(t, map[string]string{"plex": "services:\n  plex:\n    image: plex:1.0.0\n"})
 	args := append(batchArgs(appsDir), "-allowed-root", batchDestRoot)
-	code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, args, testEnv(f, "test-api-key"))
+	code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, args, testEnv(f, "test-api-key"), nil)
 	if code != exitUsage {
 		t.Fatalf("exit code = %d, want 2", code)
 	}
@@ -191,7 +195,7 @@ func TestRunBatchEmptyDiscoveryExitUsage(t *testing.T) {
 	f := newFakeMiddleware(t)
 	appsDir := t.TempDir()
 	var stderr strings.Builder
-	code := run(context.Background(), &strings.Builder{}, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &strings.Builder{}, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitUsage {
 		t.Fatalf("exit code = %d, want 2 for an empty discovery", code)
 	}
@@ -217,7 +221,7 @@ func TestRunBatchSymlinkExitUsage(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stderr strings.Builder
-	code := run(context.Background(), &strings.Builder{}, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &strings.Builder{}, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitUsage {
 		t.Fatalf("exit code = %d, want 2 for a symlinked Compose file", code)
 	}
@@ -231,7 +235,7 @@ func TestRunBatchPauseMakesNoAPICalls(t *testing.T) {
 	appsDir := batchAppsDir(t, map[string]string{"plex": "services:\n  plex:\n    image: plex:1.0.0\n"})
 	args := append(batchArgs(appsDir), "-maintenance-pause")
 	var stdout strings.Builder
-	code := run(context.Background(), &stdout, &strings.Builder{}, args, testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &strings.Builder{}, args, testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0 for a pause", code)
 	}
@@ -248,7 +252,7 @@ func TestRunBatchDockerNotRunningExitFailed(t *testing.T) {
 	f.setDockerStatus("FAILED")
 	appsDir := batchAppsDir(t, map[string]string{"plex": "services:\n  plex:\n    image: plex:1.0.0\n"})
 	var stderr strings.Builder
-	code := run(context.Background(), &strings.Builder{}, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &strings.Builder{}, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitFailed {
 		t.Fatalf("exit code = %d, want 1 for an unreliable inventory", code)
 	}
@@ -273,7 +277,7 @@ func TestRunBatchPreflightAbortCountsEveryDiscoveredApp(t *testing.T) {
 		"broken": "services:\n  web:\n    image: \"unterminated\n",
 	})
 	var stdout, stderr strings.Builder
-	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitFailed {
 		t.Fatalf("exit code = %d, want 1 for an unreliable inventory; stderr: %s", code, stderr.String())
 	}
@@ -305,7 +309,7 @@ func TestRunBatchCatalogAppRejected(t *testing.T) {
 	f.setCatalogApp("plex", "RUNNING", map[string]any{"services": map[string]any{}})
 	appsDir := batchAppsDir(t, map[string]string{"plex": "services:\n  plex:\n    image: plex:1.0.0\n"})
 	var stderr strings.Builder
-	code := run(context.Background(), &strings.Builder{}, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &strings.Builder{}, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitFailed {
 		t.Fatalf("exit code = %d, want 1 for a catalog app refusal", code)
 	}
@@ -319,7 +323,7 @@ func TestRunBatchCatalogAppRejected(t *testing.T) {
 
 func TestRunBatchSingleModeStillRequiresItsFlags(t *testing.T) {
 	f := newFakeMiddleware(t)
-	code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, []string{"-app", "plex"}, testEnv(f, "test-api-key"))
+	code := run(context.Background(), &strings.Builder{}, &strings.Builder{}, []string{"-app", "plex"}, testEnv(f, "test-api-key"), nil)
 	if code != exitUsage {
 		t.Fatalf("exit code = %d, want 2", code)
 	}
@@ -336,7 +340,7 @@ func TestRunBatchSixtyAppsPagedInventorySharedClient(t *testing.T) {
 	}
 	appsDir := batchAppsDir(t, apps)
 	var stdout strings.Builder
-	code := run(context.Background(), &stdout, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stdout: %s", code, stdout.String())
 	}
@@ -364,7 +368,7 @@ func TestRunBatchSixtyAppsPagedInventorySharedClient(t *testing.T) {
 	// A second unchanged run creates nothing and uploads nothing.
 	putsAfterFirstRun := len(f.callsFor("filesystem.put"))
 	stdout.Reset()
-	code = run(context.Background(), &stdout, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code = run(context.Background(), &stdout, &strings.Builder{}, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("second run exit code = %d, want 0", code)
 	}
@@ -390,7 +394,7 @@ func TestRunBatchConvergedAppDisclosesSkippedRuntimeCheck(t *testing.T) {
 	f.setFile(batchDest("plex"), []byte(compose))
 	appsDir := batchAppsDir(t, map[string]string{"plex": compose})
 	var stdout, stderr strings.Builder
-	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"))
+	code := run(context.Background(), &stdout, &stderr, batchArgs(appsDir), testEnv(f, "test-api-key"), nil)
 	if code != exitOK {
 		t.Fatalf("exit code = %d, want 0; stderr: %s", code, stderr.String())
 	}

@@ -64,7 +64,10 @@
 // non-empty, so an unacknowledged or incomplete signal never triggers a
 // redeploy, and it redeploys an owned app when an acknowledged revision differs
 // from the one recorded. The reconciler never ingests secret values or hashes
-// of secret contents.
+// of secret contents. Deployment-time variable injection is a caller-side
+// concern: the packaged command resolves variable references into the desired
+// Compose bytes before the call, so this library only ever sees the rendered
+// document and its digest.
 //
 // Across invocations the reconciler keeps a small durable apply-state record in
 // a sidecar file next to the destination. Each apply pass claims the revision

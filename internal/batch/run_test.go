@@ -112,6 +112,53 @@ func TestRunChangedAppOnlyChangesThatApp(t *testing.T) {
 	}
 }
 
+// TestRunEachChangePathTouchesOnlyOwningApp walks the material change types one
+// at a time across two apps: an image, a non-secret environment value, a volume
+// declaration, and a resolved secret value arriving as rendered desired bytes,
+// since discovery renders before this boundary. Each follows the ordinary
+// per-app change pathway, re-writing and redeploying only the affected app
+// while the sibling stays a converged no-op.
+func TestRunEachChangePathTouchesOnlyOwningApp(t *testing.T) {
+	f := newFakeBatchClient()
+	disc := discoveryFor("peanut", "plex")
+	if _, err := Run(context.Background(), f, disc, reconcile.Options{}, Options{}); err != nil {
+		t.Fatalf("first Run: %v", err)
+	}
+	names := [2]string{"peanut", "plex"}
+	changes := []struct {
+		name    string
+		app     int
+		desired []byte
+	}{
+		{"image only", 1, []byte("services:\n  plex:\n    image: plexinc/pms-docker:1.43.7.0\n")},
+		{"non-secret env only", 0, []byte("services:\n  peanut:\n    image: example/peanut:1.0.0\n    environment:\n      TZ: America/Chicago\n")},
+		{"volume only", 1, []byte("services:\n  plex:\n    image: example/plex:1.0.0\n    volumes:\n      - /mnt/pool/plex:/config\n")},
+		{"resolved secret only", 0, []byte("services:\n  peanut:\n    image: example/peanut:1.0.0\n    environment:\n      TOKEN: rotated-synthetic-value\n")},
+	}
+	for _, ch := range changes {
+		other := 1 - ch.app
+		disc.Targets[ch.app].Desired = ch.desired
+		before := f.callLog()
+		res, err := Run(context.Background(), f, disc, reconcile.Options{}, Options{})
+		if err != nil {
+			t.Fatalf("%s Run: %v", ch.name, err)
+		}
+		counts := res.Counts()
+		if counts[StatusApplied] != 1 || counts[StatusConverged] != 1 {
+			t.Errorf("%s: counts = %+v, want 1 applied 1 converged", ch.name, counts)
+		}
+		log := f.callLog()[len(before):]
+		if countWith(log, "app.redeploy "+names[ch.app]) != 1 {
+			t.Errorf("%s: want one redeploy of %s, log: %v", ch.name, names[ch.app], log)
+		}
+		for _, c := range log {
+			if strings.Contains(c, names[other]) && (strings.HasPrefix(c, "filesystem.put ") || strings.HasPrefix(c, "app.redeploy ") || strings.HasPrefix(c, "app.create ")) {
+				t.Errorf("%s: sibling %s was mutated: %s", ch.name, names[other], c)
+			}
+		}
+	}
+}
+
 func TestRunSixtyAppsFailureIsolationAndRetry(t *testing.T) {
 	f := newFakeBatchClient()
 	var names []string
@@ -394,15 +441,20 @@ func TestRunCancellationStopsIssuingWork(t *testing.T) {
 		names = append(names, fmt.Sprintf("app%02d", i))
 	}
 	disc := discoveryFor(names...)
-	// The first app's write dispatch blocks until the context is cancelled,
-	// so the test controls exactly when cancellation lands mid-run.
+	// A single reader processes apps one at a time, so only the first app's
+	// write dispatch is in flight when cancellation lands. Its write blocks
+	// until the context is cancelled, which is what makes the interruption
+	// deterministic: with the default four readers the other in-flight apps
+	// would race their own unblocked writes to completion, and the fake only
+	// honours the context for the blocked path. The bounded reader matches
+	// the interruption test and keeps the run stopped at exactly this app.
 	blocked := make(chan struct{})
 	f.blockWrites[targetFor(names[0]).Path] = blocked
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	var res Result
 	go func() {
-		r, err := Run(ctx, f, disc, reconcile.Options{}, Options{})
+		r, err := Run(ctx, f, disc, reconcile.Options{}, Options{Readers: 1})
 		res = r
 		done <- err
 	}()

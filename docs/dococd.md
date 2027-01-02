@@ -182,6 +182,84 @@ delivery process owns keeping that ordering. See the delivery protocol in the
 [architecture](architecture.md) and the marker contract in the
 [entrypoint](entrypoint.md).
 
+## Deployment-time secret injection
+
+App-level secret values can ride the same Doco CD pipeline without ever
+living in Git. Declare the value as an `external_secrets` entry, forward it in
+the launcher service's `environment`, and reference it from the app's desired
+Compose file with Compose interpolation:
+
+```yaml
+# .doco-cd.yml
+external_secrets:
+  TRUENAS_API_KEY: op://<vault>/<item>/credential
+  KOMETA_PLEX_TOKEN: op://<vault>/<item>/token
+```
+
+```yaml
+# docker/truenas/compose.yaml (launcher)
+services:
+  reconcile:
+    # ...
+    environment:
+      TRUENAS_URL: https://truenas.example
+      TRUENAS_API_KEY: ${TRUENAS_API_KEY}
+      KOMETA_PLEX_TOKEN: ${KOMETA_PLEX_TOKEN}
+```
+
+```yaml
+# the app's desired Compose file in the desired tree
+services:
+  kometa:
+    environment:
+      PLEX_TOKEN: ${KOMETA_PLEX_TOKEN:?Kometa token missing}
+```
+
+Doco-CD v0.143.0 mechanics, source-verified:
+
+- Pre-deploy resolves `external_secrets` from the provider and merges the
+  values into the deployment environment before the deployment project hash is
+  computed.
+- The hash covers the interpolated launcher environment, so a provider-side
+  rotation changes the hash and the deployment proceeds even with the same Git
+  commit. The production launcher sets `force_recreate: true`, so the
+  reconciler re-runs on every admitted deployment regardless.
+- The resolved values reach the reconciler runtime as process environment
+  variables, and the helper renders them into the stored Compose file with
+  deploy-stable dollar escaping at invocation time (see the
+  [entrypoint](entrypoint.md) contract).
+
+A rotation with Git unchanged therefore converges through the ordinary change
+path: new resolved value, changed rendered bytes, file re-write plus redeploy.
+Repeated runs with the same values are verified zero-write no-ops.
+
+Boundaries and requirements:
+
+- Doco-CD delivers resolved values only into the containers it deploys
+  (environment interpolation and compose secrets/configs). There is no
+  host, dataset, or TrueNAS-middleware delivery, so app-level variables must
+  be declared in the launcher service environment for Doco-CD to both detect
+  value changes and forward them to the reconciler runtime.
+- The helper interpolates from the reconciler's whole process environment, so
+  any variable present at runtime is eligible for resolution, while only the
+  variables a Compose file explicitly references are forwarded to the target.
+  Treat that runtime environment as operator-trusted and do not place
+  unrelated secrets in it that an app does not reference.
+- The rendered file with resolved values persists in plaintext in the app
+  dataset through the FULL_ADMIN transfer identity, and dataset permissions
+  are the boundary. The apply-state sidecar keeps only the digest, and values
+  are redacted from every outcome line.
+- Reference a secret-bearing variable with `${VAR:?message}` so a missing value
+  is a hard error naming the variable instead of silently blanking. A plain
+  unset reference still resolves to empty with a warning, matching Compose, so
+  the required form is the supported way to keep a secret from deploying unset,
+  and moving a document onto it is additive rather than breaking. When the
+  provider delivers no value the render fails: in single-app mode that is exit
+  2 before any TrueNAS call, and in batch mode only that app is rejected, its
+  last good file stays, and the run exits 1.
+- The reconciler's own `TRUENAS_*` connection variables are reserved and may
+  never be referenced from an app Compose file.
+
 ## Batch mapping (one reconciler per TrueNAS machine)
 
 A machine with many apps keeps one app per standard Compose file in its own

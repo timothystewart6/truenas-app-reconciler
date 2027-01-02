@@ -6,13 +6,18 @@
 // drift through the supported middleware API, verifies the result, prints a
 // human-readable outcome, and exits nonzero on failure.
 //
-// Credentials are injected at runtime through the environment and are never
-// accepted as flags, never logged, and redacted from any error output. The
-// command never reads or writes secret values: externally managed secrets stay
-// under the operator's delivery mechanism, which signals a new revision through
-// the atomic marker file described in docs/entrypoint.md. The command is
-// packaged into a minimal non-root container, and a documented Doco CD mapping
-// schedules it; see docs/packaging.md and docs/dococd.md.
+// Credentials and deployment-time variable values are injected at runtime
+// through the environment and are never accepted as flags, never logged, and
+// redacted from any error output. Compose documents may reference environment
+// variables with Compose interpolation; the command resolves them at the
+// invocation boundary, escapes every dollar sign for deploy-stable re-parsing
+// on TrueNAS, and stores the rendered form (see docs/entrypoint.md). The
+// reconciler's own TRUENAS_* connection variables are reserved and may never
+// be referenced from a Compose document. Externally managed secret files stay
+// under the operator's delivery mechanism, which signals a new revision
+// through the atomic marker file described in docs/entrypoint.md. The command
+// is packaged into a minimal non-root container, and a documented Doco CD
+// mapping schedules it; see docs/packaging.md and docs/dococd.md.
 package main
 
 import (
@@ -28,6 +33,7 @@ import (
 	"time"
 
 	"github.com/timothystewart6/truenas-app-reconciler/internal/batch"
+	"github.com/timothystewart6/truenas-app-reconciler/internal/interp"
 	"github.com/timothystewart6/truenas-app-reconciler/internal/reconcile"
 	"github.com/timothystewart6/truenas-app-reconciler/internal/truenas"
 )
@@ -42,6 +48,19 @@ const (
 	exitFailed = 1
 	exitUsage  = 2
 )
+
+// reservedInterpVars are the variables a Compose document may never
+// reference: they carry the reconciler's own connection credentials, so
+// interpolating one would write a credential into the stored file. Any
+// reference is a usage error reported before any TrueNAS call.
+var reservedInterpVars = map[string]bool{
+	"TRUENAS_URL":               true,
+	"TRUENAS_USERNAME":          true,
+	"TRUENAS_API_KEY":           true,
+	"TRUENAS_TRANSFER_API_KEY":  true,
+	"TRUENAS_TRANSFER_USERNAME": true,
+	"TRUENAS_API_VERSION":       true,
+}
 
 const usageText = `Usage: truenas-app-reconciler -app NAME -path DEST -compose FILE [flags]
 
@@ -73,6 +92,18 @@ Flags:
                                published by the delivery process (see docs/entrypoint.md)
   -settle-timeout duration     optional bound on waiting for a transitional app to settle
 
+Deploy-time variable injection:
+Compose files may reference environment variables with Compose interpolation
+($VAR, ${VAR}, ${VAR:-default}, ${VAR:?required}, and the other documented
+forms). Variables resolve from the process environment at invocation time,
+every dollar sign in the result is escaped so the TrueNAS-side re-parse is an
+identity, and the rendered form is what gets stored and digested. The
+TRUENAS_* connection variables above are reserved and may never be referenced.
+A missing required variable, a reserved reference, or a malformed expression
+exits 2 before any TrueNAS call; an unset plain variable warns and blanks.
+Managed files (-managed-file) are managed verbatim and never interpolated.
+See docs/entrypoint.md.
+
 Batch mode (-apps-dir with -destination-root) discovers every
 <apps-dir>/<name>/compose.yaml offline, maps it to app NAME and destination
 <destination-root>/<name>/compose.yaml, and reconciles each app through the
@@ -81,8 +112,9 @@ be mixed with single-app flags (-app, -path, -compose, -managed-file,
 -external-revision-marker) or -allowed-root; batch mode enforces the
 canonical destination root. Unsafe or incomplete batch input (symlinks,
 non-regular files, duplicate destinations, empty discovery, unreadable scan)
-exits 2 before any TrueNAS call; an empty or malformed per-app Compose file
-rejects only that app, keeps its last good file, and exits 1.
+exits 2 before any TrueNAS call; an empty or malformed per-app Compose file or
+an invalid variable expression rejects only that app, keeps its last good
+file, and exits 1.
 
 Connection settings come from the environment, never from flags:
   TRUENAS_URL                  TrueNAS base URL, for example https://truenas.example
@@ -108,13 +140,14 @@ func (m *managedFileFlag) Set(v string) error {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	os.Exit(run(ctx, os.Stdout, os.Stderr, os.Args[1:], os.Getenv))
+	os.Exit(run(ctx, os.Stdout, os.Stderr, os.Args[1:], os.Getenv, os.Environ))
 }
 
 // run executes one reconcile invocation and returns the process exit code.
 // It is split from main so tests can drive the real entry point end to end
-// against a local fake API with injectable streams and environment.
-func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv func(string) string) int {
+// against a local fake API with injectable streams and environment. A nil
+// environ means no variables are available for interpolation.
+func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv func(string) string, environ func() []string) int {
 	fs := flag.NewFlagSet("truenas-app-reconciler", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usageText) }
@@ -154,7 +187,7 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 			fs.Usage()
 			return exitUsage
 		}
-		return runBatch(ctx, stdout, stderr, getenv, *appsDir, *destRoot, *lockDir, *maintenancePause, *settleTimeout)
+		return runBatch(ctx, stdout, stderr, getenv, *appsDir, *destRoot, *lockDir, *maintenancePause, *settleTimeout, environ)
 	}
 	if *appName == "" || *destPath == "" || *composeSrc == "" {
 		fmt.Fprintln(stderr, "reconcile: -app, -path, and -compose are required")
@@ -176,6 +209,27 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 		fmt.Fprintf(stderr, "reconcile: read desired Compose file: %v\n", err)
 		return exitUsage
 	}
+	// Deployment-time variable injection happens at this invocation boundary:
+	// every variable reference in the desired document is resolved from the
+	// process environment, every dollar sign in the result is escaped so the
+	// TrueNAS-side re-parse is an identity, and the rendered bytes are what
+	// get compared, stored, and digested. An invalid expression, a missing
+	// required variable, or a reserved reference is a usage error reported
+	// before any TrueNAS call. Managed files are not interpolated: like
+	// Compose env_file content, they are managed verbatim.
+	interpEnv := interpEnvFrom(environ)
+	rendered, err := interp.Render(desired, interpEnv, reservedInterpVars)
+	if err != nil {
+		fmt.Fprintf(stderr, "reconcile: %v\n", err)
+		return exitUsage
+	}
+	for _, w := range rendered.Warnings {
+		fmt.Fprintf(stderr, "reconcile: warning: %s\n", w)
+	}
+	desired = rendered.Rendered
+	// Resolved variable values join the credential redaction set, so an
+	// upstream error that echoed one cannot leak it into outcome output.
+	secrets := append([]string{apiKey, transferKey}, referencedValues(interpEnv, rendered.Referenced)...)
 	files, code := readManagedFiles(managed, stderr)
 	if code != exitOK {
 		return code
@@ -228,7 +282,7 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 		Transfer:   truenas.Identity{Username: getenv("TRUENAS_TRANSFER_USERNAME"), APIKey: transferKey},
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "reconcile: %s\n", redact(err.Error(), apiKey, transferKey))
+		fmt.Fprintf(stderr, "reconcile: %s\n", redact(err.Error(), secrets...))
 		return exitUsage
 	}
 	defer client.Close()
@@ -241,10 +295,10 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 		// Either way the applied state was not claimed, and a later invocation
 		// recovers through the durable pending claim.
 		if ctx.Err() != nil {
-			fmt.Fprintf(stderr, "reconcile: cancelled: app %q: %s\n", *appName, redact(strings.TrimSpace(err.Error()), apiKey, transferKey))
+			fmt.Fprintf(stderr, "reconcile: cancelled: app %q: %s\n", *appName, redact(strings.TrimSpace(err.Error()), secrets...))
 			return exitFailed
 		}
-		fmt.Fprintf(stderr, "reconcile: failed: app %q: %s\n", *appName, redact(strings.TrimSpace(err.Error()), apiKey, transferKey))
+		fmt.Fprintf(stderr, "reconcile: failed: app %q: %s\n", *appName, redact(strings.TrimSpace(err.Error()), secrets...))
 		return exitFailed
 	}
 
@@ -280,7 +334,7 @@ func actionDetail(a reconcile.Action) string {
 // validate the invocation, honor a maintenance pause, take the runner-local
 // exclusion locks, then reconcile every discovered app through one shared
 // client and one paged inventory scan, and print one aggregate outcome.
-func runBatch(ctx context.Context, stdout, stderr io.Writer, getenv func(string) string, appsDir, destRoot, lockDir string, maintenancePause bool, settleTimeout time.Duration) int {
+func runBatch(ctx context.Context, stdout, stderr io.Writer, getenv func(string) string, appsDir, destRoot, lockDir string, maintenancePause bool, settleTimeout time.Duration, environ func() []string) int {
 	baseURL := getenv("TRUENAS_URL")
 	username := getenv("TRUENAS_USERNAME")
 	apiKey := getenv("TRUENAS_API_KEY")
@@ -290,13 +344,20 @@ func runBatch(ctx context.Context, stdout, stderr io.Writer, getenv func(string)
 		return exitUsage
 	}
 	// Discovery is fully offline and fail-safe: unsafe or incomplete batch
-	// input aborts before any TrueNAS call, and per-app input problems reject
-	// only that app while the rest of the scan continues.
-	disc, err := batch.Discover(appsDir, destRoot)
+	// input aborts before any TrueNAS call, and per-app input problems,
+	// including invalid variable expressions, reject only that app while the
+	// rest of the scan continues. Every app's Compose document is rendered
+	// with deployment-time variable injection at this same boundary.
+	interpEnv := interpEnvFrom(environ)
+	disc, err := batch.Discover(appsDir, destRoot, interpEnv, reservedInterpVars)
 	if err != nil {
 		fmt.Fprintf(stderr, "reconcile: %s\n", err)
 		return exitUsage
 	}
+	for _, w := range disc.Warnings {
+		fmt.Fprintf(stderr, "reconcile: warning: %s\n", w)
+	}
+	secrets := append([]string{apiKey, transferKey}, referencedValues(interpEnv, disc.ReferencedVars)...)
 	// A maintenance pause is an explicit operator hold: the pass reads no app
 	// state and changes nothing, and reports the pause as a success distinct
 	// from convergence. Rejected apps are input failures and are reported
@@ -345,13 +406,13 @@ func runBatch(ctx context.Context, stdout, stderr io.Writer, getenv func(string)
 		SettleTimeout: settleTimeout,
 	}
 	res, runErr := batch.Run(ctx, client, disc, recOpts, batch.Options{})
-	printBatchOutcome(stdout, stderr, res, apiKey, transferKey)
+	printBatchOutcome(stdout, stderr, res, secrets...)
 	if runErr != nil {
 		if ctx.Err() != nil {
 			fmt.Fprintf(stderr, "reconcile: batch cancelled: %s\n", ctx.Err())
 			return exitFailed
 		}
-		fmt.Fprintf(stderr, "reconcile: batch failed: %s\n", redact(strings.TrimSpace(runErr.Error()), apiKey, transferKey))
+		fmt.Fprintf(stderr, "reconcile: batch failed: %s\n", redact(strings.TrimSpace(runErr.Error()), secrets...))
 		return exitFailed
 	}
 	if ctx.Err() != nil {
@@ -466,6 +527,38 @@ func readExternalMarker(markerPath string, stderr io.Writer) reconcile.ExternalS
 		return reconcile.ExternalSignal{}
 	}
 	return reconcile.ExternalSignal{Revision: revision, Delivered: true}
+}
+
+// interpEnvFrom builds the deployment-time interpolation variable map from the
+// process environment. A nil environ means no variables are available, so
+// every reference is unset: plain references warn and blank, required
+// references fail the invocation.
+func interpEnvFrom(environ func() []string) map[string]string {
+	if environ == nil {
+		return nil
+	}
+	return interp.FromEnv(environ())
+}
+
+// referencedValues returns the resolved values of the named variables so the
+// outcome printer can redact them alongside the API credentials. Each value is
+// added in both its raw form and its dollar-escaped form, because the rendered
+// document stores the escaped form and an upstream error can echo either one;
+// a raw-only set would miss the escaped bytes the stored file actually carries.
+// Empty values are skipped: they redact nothing.
+func referencedValues(env map[string]string, names []string) []string {
+	var values []string
+	for _, name := range names {
+		value, ok := env[name]
+		if !ok || value == "" {
+			continue
+		}
+		values = append(values, value)
+		if escaped := interp.EscapeDollars(value); escaped != value {
+			values = append(values, escaped)
+		}
+	}
+	return values
 }
 
 // redact removes known secret values from a message so an upstream error can
