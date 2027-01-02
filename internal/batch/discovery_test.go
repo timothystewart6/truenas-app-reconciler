@@ -347,3 +347,29 @@ func TestDiscoverAcceptsYAMLOutsideDriftSubset(t *testing.T) {
 		t.Errorf("targets = %+v rejected = %+v, want the anchored document accepted", disc.Targets, disc.Rejected)
 	}
 }
+
+// TestDiscoverSecretCapableClassification covers the render-evidence
+// classification: any variable reference, resolved or warned-unset, marks the
+// target secret-capable so its destination takes the protection flow; a
+// document with no references renders to its authored bytes and stays
+// ordinary.
+func TestDiscoverSecretCapableClassification(t *testing.T) {
+	appsDir := t.TempDir()
+	writeAppDir(t, appsDir, "plain", peanutCompose)
+	writeAppDir(t, appsDir, "resolved", "services:\n  web:\n    image: nginx:${TAG}\n")
+	writeAppDir(t, appsDir, "unset", "services:\n  web:\n    image: nginx:${MISSING_TAG}\n")
+
+	disc, err := Discover(appsDir, testDestRoot, map[string]string{"TAG": "3.19"}, nil)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(disc.Rejected) != 0 {
+		t.Fatalf("rejected = %v, want none", disc.Rejected)
+	}
+	wantCapable := map[string]bool{"plain": false, "resolved": true, "unset": true}
+	for _, dt := range disc.Targets {
+		if got := dt.Target.SecretCapable; got != wantCapable[dt.Target.AppName] {
+			t.Errorf("app %q SecretCapable = %v, want %v", dt.Target.AppName, got, wantCapable[dt.Target.AppName])
+		}
+	}
+}

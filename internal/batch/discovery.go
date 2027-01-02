@@ -134,6 +134,12 @@ func Discover(appsDir, destRoot string, env map[string]string, reserved map[stri
 		target := reconcile.Target{
 			AppName: name,
 			Path:    filepath.Join(destRoot, name, composeFileName),
+			// Render evidence classifies the app: any variable reference,
+			// resolved or warned-unset, makes the rendered Compose
+			// potentially secret-capable and its destination protected.
+			// No references means the rendered bytes are the authored
+			// bytes and the destination stays ordinary.
+			SecretCapable: len(rendered.Referenced) > 0,
 		}
 		// The library's single source of truth validates the app name and the
 		// canonical destination under the enforced root.

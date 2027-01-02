@@ -241,6 +241,12 @@ func run(ctx context.Context, stdout, stderr io.Writer, args []string, getenv fu
 		Path:     *destPath,
 		Files:    files,
 		External: external,
+		// Render evidence is the classification: any variable reference in
+		// the desired document, resolved or warned-unset, makes the rendered
+		// Compose potentially secret-capable, so the destination takes the
+		// protection flow. A document with no references renders to its
+		// authored bytes and stays ordinary.
+		SecretCapable: len(rendered.Referenced) > 0,
 	}
 	// Validate the target through the library's single source of truth before
 	// constructing a client, so an invalid target is a usage error reported
@@ -456,7 +462,7 @@ func printBatchOutcome(stdout, stderr io.Writer, res batch.Result, secrets ...st
 		case batch.StatusFailed:
 			fmt.Fprintf(stderr, "failed: app %q: %s\n", o.App, redact(strings.TrimSpace(o.Err.Error()), secrets...))
 		case batch.StatusRejected:
-			fmt.Fprintf(stderr, "rejected: app %q: %s\n", o.App, o.Err)
+			fmt.Fprintf(stderr, "rejected: app %q: %s\n", o.App, redact(strings.TrimSpace(o.Err.Error()), secrets...))
 		case batch.StatusUnattempted:
 			if o.Err != nil {
 				fmt.Fprintf(stderr, "not attempted: app %q: %s\n", o.App, redact(strings.TrimSpace(o.Err.Error()), secrets...))

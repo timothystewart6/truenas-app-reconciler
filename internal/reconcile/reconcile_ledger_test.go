@@ -23,7 +23,7 @@ func runtimeClaim(compose []byte, attempts int) applyState {
 func noMutationCalls(t *testing.T, f *fakeClient) {
 	t.Helper()
 	for _, c := range f.callList() {
-		if strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") || strings.HasPrefix(c, "WriteFile:") {
+		if strings.HasPrefix(c, "CreateApp:") || strings.HasPrefix(c, "RedeployApp:") || strings.HasPrefix(c, "WriteFile") {
 			t.Errorf("unexpected mutation call %q", c)
 		}
 	}
@@ -358,7 +358,7 @@ func TestReconcileRuntimeExhaustedLedgerFileDriftRearmStops(t *testing.T) {
 	}
 	f.failRedeploy = false
 	redeploysBefore := countCalls(f.callList(), "RedeployApp:")
-	writesBefore := countCalls(f.callList(), "WriteFile:")
+	writesBefore := countCalls(f.callList(), "WriteFile")
 
 	// Persistent judged drift with converged inputs: the budget is exhausted,
 	// so every later pass stops without a redeploy or a write.
@@ -371,7 +371,7 @@ func TestReconcileRuntimeExhaustedLedgerFileDriftRearmStops(t *testing.T) {
 	if got := countCalls(f.callList(), "RedeployApp:") - redeploysBefore; got != 0 {
 		t.Errorf("%d redeploys after exhaustion, want 0", got)
 	}
-	if got := countCalls(f.callList(), "WriteFile:") - writesBefore; got != 0 {
+	if got := countCalls(f.callList(), "WriteFile") - writesBefore; got != 0 {
 		t.Errorf("%d writes after exhaustion, want 0", got)
 	}
 }

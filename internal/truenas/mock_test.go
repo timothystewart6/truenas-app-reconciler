@@ -55,6 +55,12 @@ type mockServer struct {
 
 	dispatchFn func(req *rpcRequest) (*rpcResponse, bool)
 
+	// uploadErrStatus, when non-zero, makes /_upload reply with that HTTP
+	// status and the uploadErrBody text instead of a job id, so tests can
+	// assert the client never echoes server-side body content on failure.
+	uploadErrStatus int
+	uploadErrBody   string
+
 	// appRows is the app.query table honored by the mock; appQueryOffsets
 	// records the offset option seen on each app.query call.
 	appRows         []map[string]any
@@ -438,7 +444,15 @@ func (m *mockServer) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	m.mu.Lock()
 	m.uploads = append(m.uploads, rec)
+	status, body := m.uploadErrStatus, m.uploadErrBody
 	m.mu.Unlock()
+	if status != 0 {
+		w.WriteHeader(status)
+		if body != "" {
+			w.Write([]byte(body))
+		}
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Write([]byte(`{"job_id": 105}`))
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -265,8 +266,102 @@ func (f *fakeBatchClient) ReadFile(ctx context.Context, path string) (io.ReadClo
 	return io.NopCloser(bytes.NewReader(content)), nil
 }
 
+// Stat reproduces filesystem.stat: the batch fake reports seeded and
+// pre-created destinations as protected (0600); missing paths map to
+// ErrNotFound like the scoped ENOENT client mapping. A path that directly
+// contains a stored file synthesizes its trusted 0755 root-owned parent-
+// directory entry, so the protection flow's parent gate can be exercised.
+func (f *fakeBatchClient) Stat(ctx context.Context, entryPath string) (*truenas.FileStat, error) {
+	f.enter("filesystem.stat "+entryPath, false)
+	defer f.leave(false)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.files[entryPath]; !ok {
+		for k := range f.files {
+			if path.Dir(k) == entryPath {
+				return &truenas.FileStat{Type: "DIRECTORY", Mode: 0o755, Realpath: entryPath}, nil
+			}
+		}
+		return nil, fmt.Errorf("Path %s not found: %w", entryPath, truenas.ErrNotFound)
+	}
+	return &truenas.FileStat{Type: "FILE", Mode: 0o600, Realpath: entryPath}, nil
+}
+
+// MkdirProtected records the synchronous protected directory pre-creation.
+func (f *fakeBatchClient) MkdirProtected(ctx context.Context, path string) error {
+	f.enter("filesystem.mkdir "+path, true)
+	defer f.leave(true)
+	return nil
+}
+
+// ProtectFile reproduces the empty-body protected put that pre-creates a
+// missing destination. The recorded name is deliberately distinct from
+// filesystem.put so exact-match call assertions on content writes remain
+// valid.
+func (f *fakeBatchClient) ProtectFile(ctx context.Context, path string) (truenas.JobHandle, error) {
+	f.enter("filesystem.put-protected "+path, true)
+	defer f.leave(true)
+	if f.mutationDelay > 0 {
+		time.Sleep(f.mutationDelay)
+	}
+	// A dispatch failure aborts the protection before any file is created,
+	// mirroring the reconciler core failing closed and never reaching the
+	// content upload for that destination.
+	if _, ok := f.dispatchErrs[path]; ok {
+		return truenas.JobHandle{}, fmt.Errorf("dispatch failed for %s", path)
+	}
+	f.mu.Lock()
+	f.files[path] = []byte{}
+	f.mu.Unlock()
+	return truenas.JobHandle{ID: 1}, nil
+}
+
+// SetPerm reproduces the supported filesystem.setperm chmod: it records a
+// name distinct from the content put and honors dispatchErrs before touching
+// the file's mode.
+func (f *fakeBatchClient) SetPerm(ctx context.Context, path, mode string) (truenas.JobHandle, error) {
+	f.enter("filesystem.setperm "+path+" "+mode, true)
+	defer f.leave(true)
+	if f.mutationDelay > 0 {
+		time.Sleep(f.mutationDelay)
+	}
+	if _, ok := f.dispatchErrs[path]; ok {
+		return truenas.JobHandle{}, fmt.Errorf("dispatch failed for %s", path)
+	}
+	return truenas.JobHandle{ID: 1}, nil
+}
+
 func (f *fakeBatchClient) WriteFile(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error) {
 	f.enter("filesystem.put "+path, true)
+	defer f.leave(true)
+	if ch, ok := f.blockWrites[path]; ok {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return truenas.JobHandle{}, ctx.Err()
+		}
+	}
+	if f.mutationDelay > 0 {
+		time.Sleep(f.mutationDelay)
+	}
+	if err, ok := f.dispatchErrs[path]; ok {
+		return truenas.JobHandle{}, err
+	}
+	content, err := io.ReadAll(r)
+	if err != nil {
+		return truenas.JobHandle{}, err
+	}
+	f.mu.Lock()
+	f.files[path] = content
+	f.mu.Unlock()
+	return truenas.JobHandle{ID: 1}, nil
+}
+
+// WriteFileOrdinary reproduces the no-mode content put: the same dispatch
+// and storage behavior as the protected write, recorded under a distinct name
+// so assertions can tell the flows apart.
+func (f *fakeBatchClient) WriteFileOrdinary(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error) {
+	f.enter("filesystem.put-ordinary "+path, true)
 	defer f.leave(true)
 	if ch, ok := f.blockWrites[path]; ok {
 		select {

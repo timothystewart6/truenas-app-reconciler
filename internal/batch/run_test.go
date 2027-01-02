@@ -78,7 +78,7 @@ func TestRunSecondRunMakesZeroWrites(t *testing.T) {
 	}
 	log := f.callLog()[len(before):]
 	for _, c := range log {
-		if strings.HasPrefix(c, "filesystem.put ") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") {
+		if strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") {
 			t.Errorf("second run mutated: %s (log %v)", c, log)
 		}
 	}
@@ -106,7 +106,7 @@ func TestRunChangedAppOnlyChangesThatApp(t *testing.T) {
 		t.Errorf("expected one plex redeploy, log: %v", log)
 	}
 	for _, c := range log {
-		if strings.Contains(c, "peanut") && (strings.HasPrefix(c, "filesystem.put ") || strings.HasPrefix(c, "app.redeploy ") || strings.HasPrefix(c, "app.create ")) {
+		if strings.Contains(c, "peanut") && (strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.redeploy ") || strings.HasPrefix(c, "app.create ")) {
 			t.Errorf("peanut was mutated: %s", c)
 		}
 	}
@@ -152,7 +152,7 @@ func TestRunEachChangePathTouchesOnlyOwningApp(t *testing.T) {
 			t.Errorf("%s: want one redeploy of %s, log: %v", ch.name, names[ch.app], log)
 		}
 		for _, c := range log {
-			if strings.Contains(c, names[other]) && (strings.HasPrefix(c, "filesystem.put ") || strings.HasPrefix(c, "app.redeploy ") || strings.HasPrefix(c, "app.create ")) {
+			if strings.Contains(c, names[other]) && (strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.redeploy ") || strings.HasPrefix(c, "app.create ")) {
 				t.Errorf("%s: sibling %s was mutated: %s", ch.name, names[other], c)
 			}
 		}
@@ -292,7 +292,7 @@ func TestRunDockerNotRunningAbortsBeforeAnyMutation(t *testing.T) {
 		t.Fatalf("Run error = %v, want an unreliable-inventory abort", err)
 	}
 	for _, c := range f.callLog() {
-		if strings.HasPrefix(c, "filesystem.put ") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") || c == "app.query" {
+		if strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") || c == "app.query" {
 			t.Errorf("mutation or inventory issued despite an unreliable docker state: %s", c)
 		}
 	}
@@ -362,7 +362,7 @@ func TestRunPreflightAbortCountsEveryDiscoveredApp(t *testing.T) {
 				}
 			}
 			for _, c := range f.callLog() {
-				if strings.HasPrefix(c, "filesystem.put ") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") {
+				if strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") {
 					t.Errorf("mutation issued despite the abort: %s", c)
 				}
 			}
@@ -387,7 +387,7 @@ func TestRunCatalogAppRefused(t *testing.T) {
 		}
 	}
 	for _, c := range f.callLog() {
-		if strings.HasPrefix(c, "filesystem.put ") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") {
+		if strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") {
 			t.Errorf("catalog app mutated: %s", c)
 		}
 	}
@@ -408,7 +408,7 @@ func TestRunAmbiguousOwnershipRefused(t *testing.T) {
 		}
 	}
 	for _, c := range f.callLog() {
-		if strings.HasPrefix(c, "filesystem.put ") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") {
+		if strings.HasPrefix(c, "filesystem.put") || strings.HasPrefix(c, "app.create ") || strings.HasPrefix(c, "app.redeploy ") {
 			t.Errorf("ambiguous app mutated: %s", c)
 		}
 	}
@@ -711,7 +711,7 @@ func TestRunRepairsRuntimeDriftThroughBatch(t *testing.T) {
 	}
 	composeWrites := 0
 	for _, c := range delta {
-		if c == "filesystem.put "+plexDest {
+		if c == "filesystem.put "+plexDest || c == "filesystem.put-ordinary "+plexDest {
 			composeWrites++
 		}
 	}

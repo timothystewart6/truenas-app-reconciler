@@ -23,4 +23,11 @@ const (
 const (
 	errNameNotAuthenticated = "ENOTAUTHENTICATED"
 	errNameSessionExpired   = "EACCES"
+	// EEXIST and ENOENT name the errno a scoped CallError carries for an
+	// already-existing path (filesystem.mkdir) and a missing path
+	// (filesystem.stat), verified against TS-25.10.10. Both matches are
+	// scoped by isErrName so unrelated failures never map onto these
+	// semantics. See docs/contract.md.
+	errNameEEXIST = "EEXIST"
+	errNameENOENT = "ENOENT"
 )

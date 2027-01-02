@@ -68,3 +68,15 @@ func containsErrName(data, name string) bool {
 	}
 	return payload.ErrName == name
 }
+
+// isErrName reports whether err is a TRUENAS_CALL_ERROR whose data payload
+// names the given errno. The match is deliberately scoped like isFileMissing:
+// only the errname in the structured error data decides, so unrelated
+// EFAULT-bearing failures never map onto exists/not-found semantics.
+func isErrName(err error, name string) bool {
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.Code != errCodeTrueNASCall {
+		return false
+	}
+	return containsErrName(apiErr.Data, name)
+}

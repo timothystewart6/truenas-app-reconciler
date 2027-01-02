@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,44 @@ type fakeClient struct {
 
 	// readErrs forces a specific error for a path on ReadFile.
 	readErrs map[string]error
+
+	// fileModes tracks POSIX permission bits (S_IMODE) per stored file,
+	// mirroring the middleware mode semantics for the write-protection
+	// policy. Files not in the map default to 0600 (already protected);
+	// tests set 0644 to reproduce legacy world-readable destinations.
+	fileModes map[string]uint32
+
+	// statErrs forces a specific error for a path on Stat.
+	statErrs map[string]error
+	// statRealpaths overrides the realpath Stat reports for a path,
+	// modeling symlink indirection.
+	statRealpaths map[string]string
+	// statTypes overrides the type Stat reports for a path.
+	statTypes map[string]string
+	// statACLs marks paths whose Stat reply carries an NFSv4 ACL.
+	statACLs map[string]bool
+
+	// mkdirErr, when set, is returned by MkdirProtected.
+	mkdirErr error
+	// setPermErr, when set, is returned by SetPerm.
+	setPermErr error
+	// protectNoStick paths leave the file mode unchanged on ProtectFile,
+	// reproducing a chmod that did not land.
+	protectNoStick map[string]bool
+	// setPermNoStick paths leave the file mode unchanged on SetPerm.
+	setPermNoStick map[string]bool
+	// statUIDs overrides the owner uid Stat reports for a path, modeling a
+	// foreign-owned destination. The default is 0 (root-owned).
+	statUIDs map[string]uint32
+	// writeMode overrides the mode WriteFile leaves behind (default 0600,
+	// the middleware's post-write chmod), so tests can reproduce a write
+	// whose protection did not stick.
+	writeMode map[string]uint32
+	// dirModes tracks POSIX permission bits per synthesized parent directory
+	// (default 0755, root-owned), so tests can reproduce a group-writable
+	// parent. The statUIDs, statTypes, statRealpaths, and statACLs overrides
+	// apply to synthesized directories too.
+	dirModes map[string]uint32
 
 	// failWrite, failCreate, failRedeploy make the matching mutation return a
 	// failed job instead of applying.
@@ -84,13 +123,23 @@ type fakeJob struct {
 
 func newFakeClient() *fakeClient {
 	return &fakeClient{
-		apps:          map[string]*fakeApp{},
-		files:         map[string][]byte{},
-		jobs:          map[int]*fakeJob{},
-		readErrs:      map[string]error{},
-		createState:   truenas.AppStateRunning,
-		redeployState: truenas.AppStateRunning,
-		waitPoll:      time.Millisecond,
+		apps:           map[string]*fakeApp{},
+		files:          map[string][]byte{},
+		jobs:           map[int]*fakeJob{},
+		readErrs:       map[string]error{},
+		fileModes:      map[string]uint32{},
+		statErrs:       map[string]error{},
+		statRealpaths:  map[string]string{},
+		statTypes:      map[string]string{},
+		statACLs:       map[string]bool{},
+		protectNoStick: map[string]bool{},
+		setPermNoStick: map[string]bool{},
+		statUIDs:       map[string]uint32{},
+		writeMode:      map[string]uint32{},
+		dirModes:       map[string]uint32{},
+		createState:    truenas.AppStateRunning,
+		redeployState:  truenas.AppStateRunning,
+		waitPoll:       time.Millisecond,
 	}
 }
 
@@ -113,6 +162,14 @@ func (f *fakeClient) setFile(path string, content []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.files[path] = content
+}
+
+// setFileMode installs the POSIX permission bits Stat and the protection
+// flow report for a path.
+func (f *fakeClient) setFileMode(path string, mode uint32) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fileModes[path] = mode
 }
 
 // callList returns a copy of the recorded calls.
@@ -287,6 +344,143 @@ func (f *fakeClient) WriteFile(ctx context.Context, path string, r io.Reader) (t
 	}
 	f.mu.Lock()
 	f.files[path] = content
+	// The middleware applies the requested mode (0600) after the body lands;
+	// writeMode overrides that for failure simulation.
+	if m, ok := f.writeMode[path]; ok {
+		f.fileModes[path] = m
+	} else {
+		f.fileModes[path] = 0o600
+	}
+	f.mu.Unlock()
+	return f.newJob(truenas.JobSuccess, ""), nil
+}
+
+// WriteFileOrdinary reproduces the no-mode put: the middleware skips its
+// post-write chmod entirely, so an existing file keeps its recorded mode (an
+// entry-less file reads 0600 through the fileMode getter, mirroring the
+// seeded protected default) and a brand-new file lands at the umask default
+// 0644.
+func (f *fakeClient) WriteFileOrdinary(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error) {
+	f.record("WriteFileOrdinary:" + path)
+	f.block()
+	content, err := io.ReadAll(r)
+	if err != nil {
+		return truenas.JobHandle{}, err
+	}
+	if f.failWrite {
+		return f.newJob(truenas.JobFailed, "write failed"), nil
+	}
+	f.mu.Lock()
+	_, existed := f.files[path]
+	f.files[path] = content
+	if _, hasMode := f.fileModes[path]; !hasMode && !existed {
+		f.fileModes[path] = 0o644
+	}
+	f.mu.Unlock()
+	return f.newJob(truenas.JobSuccess, ""), nil
+}
+
+// Stat reproduces filesystem.stat: metadata only, never content. Missing
+// paths map to ErrNotFound like the scoped ENOENT client mapping. A path
+// that directly contains a stored file synthesizes its parent-directory
+// entry (the middleware's directories exist independently of the files
+// table), so the trusted-parent gate can be exercised; the stat* and dirModes
+// overrides apply to synthesized directories too.
+func (f *fakeClient) Stat(ctx context.Context, entryPath string) (*truenas.FileStat, error) {
+	f.record("Stat:" + entryPath)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err, ok := f.statErrs[entryPath]; ok {
+		return nil, err
+	}
+	if _, ok := f.files[entryPath]; !ok {
+		for k := range f.files {
+			if path.Dir(k) != entryPath {
+				continue
+			}
+			st := &truenas.FileStat{Type: "DIRECTORY", Mode: 0o755, Realpath: entryPath}
+			if uid, ok := f.statUIDs[entryPath]; ok {
+				st.UID = uid
+			}
+			if m, ok := f.dirModes[entryPath]; ok {
+				st.Mode = m
+			}
+			if t, ok := f.statTypes[entryPath]; ok {
+				st.Type = t
+			}
+			if rp, ok := f.statRealpaths[entryPath]; ok {
+				st.Realpath = rp
+			}
+			if f.statACLs[entryPath] {
+				st.ACL = true
+			}
+			return st, nil
+		}
+		return nil, fmt.Errorf("fake: Path %s not found: %w", entryPath, truenas.ErrNotFound)
+	}
+	st := &truenas.FileStat{Type: "FILE", Mode: 0o600, Realpath: entryPath}
+	if uid, ok := f.statUIDs[entryPath]; ok {
+		st.UID = uid
+	}
+	if m, ok := f.fileModes[entryPath]; ok {
+		st.Mode = m
+	}
+	if t, ok := f.statTypes[entryPath]; ok {
+		st.Type = t
+	}
+	if rp, ok := f.statRealpaths[entryPath]; ok {
+		st.Realpath = rp
+	}
+	if f.statACLs[entryPath] {
+		st.ACL = true
+	}
+	return st, nil
+}
+
+// MkdirProtected records the call and honors mkdirErr injection.
+func (f *fakeClient) MkdirProtected(ctx context.Context, path string) error {
+	f.record("MkdirProtected:" + path)
+	if f.mkdirErr != nil {
+		return f.mkdirErr
+	}
+	return nil
+}
+
+// ProtectFile reproduces the empty-body protected put that pre-creates a
+// missing destination: like the real middleware put it writes an empty body
+// (truncating anything already at the path) and the resulting mode is 0600
+// unless protectNoStick reproduces a chmod that did not land. The reconciler
+// only calls it for a path Stat proved absent.
+func (f *fakeClient) ProtectFile(ctx context.Context, path string) (truenas.JobHandle, error) {
+	f.record("ProtectFile:" + path)
+	f.block()
+	f.mu.Lock()
+	f.files[path] = []byte{}
+	if !f.protectNoStick[path] {
+		f.fileModes[path] = 0o600
+	}
+	f.mu.Unlock()
+	return f.newJob(truenas.JobSuccess, ""), nil
+}
+
+// SetPerm reproduces filesystem.setperm: a job that applies the requested
+// mode to the stored file without touching its content. setPermErr injects a
+// call failure; setPermNoStick reproduces a chmod that did not land.
+func (f *fakeClient) SetPerm(ctx context.Context, path, mode string) (truenas.JobHandle, error) {
+	f.record("SetPerm:" + path + ":" + mode)
+	f.block()
+	if f.setPermErr != nil {
+		return truenas.JobHandle{}, f.setPermErr
+	}
+	f.mu.Lock()
+	if !f.setPermNoStick[path] {
+		switch mode {
+		case "0600":
+			f.fileModes[path] = 0o600
+		case "0644":
+			f.fileModes[path] = 0o644
+		}
+	}
 	f.mu.Unlock()
 	return f.newJob(truenas.JobSuccess, ""), nil
 }
