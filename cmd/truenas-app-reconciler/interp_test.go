@@ -265,3 +265,83 @@ func TestRunBatchMissingRequiredVariableRejectsOnlyThatApp(t *testing.T) {
 		t.Error("rejected app got a destination file; its last good file must stay untouched")
 	}
 }
+
+// TestReferencedValuesIncludesEscapedForm covers AR-5/S1 at the unit level:
+// a referenced value that carries a dollar sign contributes both its raw and
+// its dollar-escaped form to the redaction set, because the rendered document
+// stores the escaped form and an upstream error can echo either one.
+func TestReferencedValuesIncludesEscapedForm(t *testing.T) {
+	env := map[string]string{
+		"PASS":  "p@ss$w0rd",
+		"PLAIN": "noplaceholder",
+		"EMPTY": "",
+	}
+	got := referencedValues(env, []string{"PASS", "PLAIN", "EMPTY", "MISSING"})
+	hasRaw, hasEscaped, plainCount := false, false, 0
+	for _, v := range got {
+		switch {
+		case v == "p@ss$w0rd":
+			hasRaw = true
+		case v == "p@ss$$w0rd":
+			hasEscaped = true
+		case v == "noplaceholder":
+			plainCount++
+		}
+		if v == "" {
+			t.Errorf("referencedValues = %v, want no empty values", got)
+		}
+	}
+	if !hasRaw || !hasEscaped {
+		t.Errorf("referencedValues = %v, want both raw and escaped forms of the dollar value", got)
+	}
+	if plainCount != 1 {
+		t.Errorf("referencedValues = %v, want the dollar-free value exactly once", got)
+	}
+}
+
+// TestRunRedactsEscapedFormOfDollarValue covers AR-5/S1 end to end: an
+// upstream failure that echoes the dollar-escaped form the rendered document
+// actually stores is still redacted, which a raw-only redaction set would miss.
+func TestRunRedactsEscapedFormOfDollarValue(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	f.setFile(testDest, []byte("services:\n  web:\n    token: ${PASS}\n"))
+	composePath := writeCompose(t, "services:\n  web:\n    token: ${PASS}\n")
+	f.setRedeployErr("middleware rejected the change: saw p@ss$$w0rd in the environment")
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), interpEnviron("PASS=p@ss$w0rd"))
+	if code != exitFailed {
+		t.Fatalf("exit code = %d, want 1; stderr: %s", code, stderr.String())
+	}
+	if strings.Contains(stderr.String(), "p@ss$$w0rd") || strings.Contains(stderr.String(), "p@ss$w0rd") {
+		t.Errorf("stderr = %q, want the resolved value redacted in both forms", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "[redacted]") {
+		t.Errorf("stderr = %q, want a redaction marker", stderr.String())
+	}
+}
+
+// TestRunInvalidYAMLExitsUsageBeforeAPICall verifies the render boundary fails
+// closed on a document that is not valid YAML: a usage error before any
+// TrueNAS call, with no document bytes or resolved values echoed.
+func TestRunInvalidYAMLExitsUsageBeforeAPICall(t *testing.T) {
+	f := newFakeMiddleware(t)
+	convergedApp(t, f)
+	composePath := writeCompose(t, "services:\n  web:\n    image: nginx:LEAKME\n  bad: [oops\n")
+	var stdout, stderr strings.Builder
+
+	code := run(context.Background(), &stdout, &stderr, baseArgs(composePath), testEnv(f, "test-api-key"), interpEnviron("TAG=3.19"))
+	if code != exitUsage {
+		t.Fatalf("exit code = %d, want 2; stderr: %s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "not valid YAML") {
+		t.Errorf("stderr = %q, want the invalid-YAML refusal", stderr.String())
+	}
+	if len(f.callLog()) != 0 {
+		t.Errorf("API calls happened before the render failure: %v", f.callLog())
+	}
+	if strings.Contains(stderr.String(), "LEAKME") || strings.Contains(stderr.String(), "nginx") {
+		t.Errorf("stderr = %q, want no document content echoed", stderr.String())
+	}
+}

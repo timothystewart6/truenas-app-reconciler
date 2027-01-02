@@ -240,13 +240,23 @@ Boundaries and requirements:
   host, dataset, or TrueNAS-middleware delivery, so app-level variables must
   be declared in the launcher service environment for Doco-CD to both detect
   value changes and forward them to the reconciler runtime.
+- The helper interpolates from the reconciler's whole process environment, so
+  any variable present at runtime is eligible for resolution, while only the
+  variables a Compose file explicitly references are forwarded to the target.
+  Treat that runtime environment as operator-trusted and do not place
+  unrelated secrets in it that an app does not reference.
 - The rendered file with resolved values persists in plaintext in the app
   dataset through the FULL_ADMIN transfer identity, and dataset permissions
   are the boundary. The apply-state sidecar keeps only the digest, and values
   are redacted from every outcome line.
-- `${VAR:?message}` fails that app's invocation with exit 2 when the provider
-  delivers no value, which keeps a missing secret from silently blanking, and
-  in batch mode only that app is rejected while its last good file stays.
+- Reference a secret-bearing variable with `${VAR:?message}` so a missing value
+  is a hard error naming the variable instead of silently blanking. A plain
+  unset reference still resolves to empty with a warning, matching Compose, so
+  the required form is the supported way to keep a secret from deploying unset,
+  and moving a document onto it is additive rather than breaking. When the
+  provider delivers no value the render fails: in single-app mode that is exit
+  2 before any TrueNAS call, and in batch mode only that app is rejected, its
+  last good file stays, and the run exits 1.
 - The reconciler's own `TRUENAS_*` connection variables are reserved and may
   never be referenced from an app Compose file.
 

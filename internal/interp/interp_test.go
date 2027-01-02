@@ -15,6 +15,16 @@ func renderOne(t *testing.T, doc string, env map[string]string) Result {
 	return res
 }
 
+// renderErr asserts Render fails and returns the error message.
+func renderErr(t *testing.T, doc string, env map[string]string, reserved map[string]bool) string {
+	t.Helper()
+	_, err := Render([]byte(doc), env, reserved)
+	if err == nil {
+		t.Fatalf("Render(%q) succeeded, want an error", doc)
+	}
+	return err.Error()
+}
+
 func TestRenderNoDollarDocIsByteIdentical(t *testing.T) {
 	doc := "services:\n  web:\n    image: nginx:alpine # no variables here\n"
 	res := renderOne(t, doc, map[string]string{"TAG": "3.19"})
@@ -34,9 +44,9 @@ func TestRenderPlainReferences(t *testing.T) {
 	}{
 		{"image: nginx:${TAG}\n", "image: nginx:3.19\n"},
 		{"image: nginx:$TAG\n", "image: nginx:3.19\n"},
-		{"v: ${EMPTY}\n", "v: \n"},
-		{"v: $EMPTY\n", "v: \n"},
 		{"a: ${TAG}${TAG}\n", "a: 3.193.19\n"},
+		{"v: ${UNSET:-a b c}\n", "v: a b c\n"},
+		{"v: ${A:-x}y}\n", "v: xy}\n"},
 	}
 	for _, tc := range cases {
 		if got := string(renderOne(t, tc.doc, env).Rendered); got != tc.want {
@@ -45,29 +55,77 @@ func TestRenderPlainReferences(t *testing.T) {
 	}
 }
 
+// TestRenderEmptyResolutionIsPresentEmpty covers F2: an empty resolution must
+// render as "" (a present-but-empty YAML string), never as a null, so the
+// container sees the variable the way Compose reports it.
+func TestRenderEmptyResolutionIsPresentEmpty(t *testing.T) {
+	env := map[string]string{"EMPTY": ""}
+	for _, doc := range []string{"v: ${EMPTY}\n", "v: $EMPTY\n"} {
+		got := string(renderOne(t, doc, env).Rendered)
+		if got != "v: \"\"\n" {
+			t.Errorf("Render(%q) = %q, want the present-but-empty form %q", doc, got, "v: \"\"\n")
+		}
+	}
+}
+
+// TestRenderUnsetBareWarnsAndBlanks covers AR-2: a plain reference with no
+// value blanks (Compose parity) and emits an explicit safe diagnostic naming
+// only the variable.
+func TestRenderUnsetBareWarnsAndBlanks(t *testing.T) {
+	res := renderOne(t, "v: ${UNSET}\n", nil)
+	if got := string(res.Rendered); got != "v: \"\"\n" {
+		t.Errorf("Rendered = %q, want %q", got, "v: \"\"\n")
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "UNSET") {
+		t.Errorf("warnings = %v, want one naming UNSET", res.Warnings)
+	}
+	if strings.Contains(res.Warnings[0], "variable") && !strings.Contains(res.Warnings[0], "is not set") {
+		t.Errorf("warning = %q, want the not-set diagnostic", res.Warnings[0])
+	}
+	// A bare reference inside a word warns too, matching the engine.
+	res = renderOne(t, "v: $UNSET$TAG\n", map[string]string{"TAG": "3.19"})
+	if got := string(res.Rendered); got != "v: \"3.19\"\n" {
+		t.Errorf("Rendered = %q, want %q", got, "v: \"3.19\"\n")
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "UNSET") {
+		t.Errorf("warnings = %v, want one naming UNSET", res.Warnings)
+	}
+	// Warnings are deduplicated in first-occurrence order.
+	res = renderOne(t, "a: ${UNSET}\nb: ${UNSET}\n", nil)
+	if len(res.Warnings) != 1 {
+		t.Errorf("warnings = %v, want the unset warning deduplicated to one", res.Warnings)
+	}
+}
+
 func TestRenderOperatorForms(t *testing.T) {
 	env := map[string]string{"SET": "real", "EMPTY": ""}
 	cases := []struct {
-		name string
-		doc  string
-		want string
+		name  string
+		doc   string
+		want  string
+		warns int
 	}{
-		{"default unset", "v: ${UNSET:-d}\n", "v: d\n"},
-		{"default set", "v: ${SET:-d}\n", "v: real\n"},
-		{"default empty uses", "v: ${EMPTY:-d}\n", "v: d\n"},
-		{"dash default empty is set", "v: ${EMPTY-d}\n", "v: \n"},
-		{"dash default unset", "v: ${UNSET-d}\n", "v: d\n"},
-		{"plus set", "v: ${SET:+w}\n", "v: w\n"},
-		{"plus empty", "v: ${EMPTY:+w}\n", "v: \n"},
-		{"plus unset", "v: ${UNSET:+w}\n", "v: \n"},
-		{"plus no colon empty is set", "v: ${EMPTY+w}\n", "v: w\n"},
-		{"plus no colon unset", "v: ${UNSET+w}\n", "v: \n"},
-		{"word with spaces", "v: ${UNSET:-a b c}\n", "v: a b c\n"},
+		{"default unset", "v: ${UNSET:-d}\n", "v: d\n", 0},
+		{"default set", "v: ${SET:-d}\n", "v: real\n", 0},
+		{"default empty uses", "v: ${EMPTY:-d}\n", "v: d\n", 0},
+		{"dash default empty is set", "v: ${EMPTY-d}\n", "v: \"\"\n", 0},
+		{"dash default unset", "v: ${UNSET-d}\n", "v: d\n", 0},
+		{"plus set", "v: ${SET:+w}\n", "v: w\n", 0},
+		{"plus empty", "v: ${EMPTY:+w}\n", "v: \"\"\n", 0},
+		{"plus unset", "v: ${UNSET:+w}\n", "v: \"\"\n", 0},
+		{"plus no colon empty is set", "v: ${EMPTY+w}\n", "v: w\n", 0},
+		{"plus no colon unset", "v: ${UNSET+w}\n", "v: \"\"\n", 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := string(renderOne(t, tc.doc, env).Rendered); got != tc.want {
+			res := renderOne(t, tc.doc, env)
+			if got := string(res.Rendered); got != tc.want {
 				t.Errorf("Render(%q) = %q, want %q", tc.doc, got, tc.want)
+			}
+			// Operator forms are not bare paths, so they never warn even when
+			// the referenced name is unset; only the scan's bare-path rule does.
+			if len(res.Warnings) != tc.warns {
+				t.Errorf("warnings = %v, want %d", res.Warnings, tc.warns)
 			}
 		})
 	}
@@ -78,8 +136,9 @@ func TestRenderRequiredOperators(t *testing.T) {
 	if res := renderOne(t, "v: ${SET:?must}\n", env); string(res.Rendered) != "v: real\n" {
 		t.Errorf("required set = %q, want the value", res.Rendered)
 	}
-	if res := renderOne(t, "v: ${EMPTY?must}\n", env); string(res.Rendered) != "v: \n" {
-		t.Errorf("required no-colon empty = %q, want the empty value", res.Rendered)
+	// The no-colon form only fails on unset, so an empty value passes through.
+	if res := renderOne(t, "v: ${EMPTY?must}\n", env); string(res.Rendered) != "v: \"\"\n" {
+		t.Errorf("required no-colon empty = %q, want %q", res.Rendered, "v: \"\"\n")
 	}
 	errCases := []struct {
 		name string
@@ -93,156 +152,85 @@ func TestRenderRequiredOperators(t *testing.T) {
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := Render([]byte(tc.doc), env, nil)
-			if err == nil {
-				t.Fatalf("Render(%q) succeeded, want a required-variable error", tc.doc)
-			}
+			msg := renderErr(t, tc.doc, env, nil)
 			for _, want := range tc.want {
-				if !strings.Contains(err.Error(), want) {
-					t.Errorf("error = %q, want it to mention %q", err.Error(), want)
+				if !strings.Contains(msg, want) {
+					t.Errorf("error = %q, want it to mention %q", msg, want)
 				}
 			}
-			if !strings.Contains(err.Error(), "line 1") {
-				t.Errorf("error = %q, want a line number", err.Error())
+			if !strings.Contains(msg, "line 1") {
+				t.Errorf("error = %q, want a line number", msg)
 			}
 		})
 	}
 }
 
-func TestRenderSinglePassValuesStayLiteral(t *testing.T) {
-	env := map[string]string{
-		"TRAP":   "${OTHER}",
-		"DOLLAR": "p@ss$word",
-		"BARE":   "$DOLLAR",
-		"OTHER":  "should not resolve",
+// TestRenderRequiredReasonIsRawNotResolved verifies a required-variable error
+// carries the raw authored reason word, never its resolved form, and never
+// document bytes beyond the variable name.
+func TestRenderRequiredReasonIsRawNotResolved(t *testing.T) {
+	env := map[string]string{"OTHER": "resolved-secret"} // UNSET stays unset so :? fires
+	msg := renderErr(t, "v: ${UNSET:?${OTHER}}\n", env, nil)
+	if !strings.Contains(msg, "${OTHER}") {
+		t.Errorf("error = %q, want the raw authored reason word", msg)
 	}
-	// A value containing ${OTHER} is inserted literally and then escaped, so
-	// the deploy-time re-parse sees it as literal text, never a new reference.
-	res := renderOne(t, "v: ${TRAP}\n", env)
-	if want := "v: $${OTHER}\n"; string(res.Rendered) != want {
-		t.Errorf("Rendered = %q, want %q", res.Rendered, want)
-	}
-	// A value containing a bare $DOLLAR reference is likewise never rescanned.
-	res = renderOne(t, "v: ${BARE}\n", env)
-	if want := "v: $$DOLLAR\n"; string(res.Rendered) != want {
-		t.Errorf("Rendered = %q, want %q", res.Rendered, want)
-	}
-	// A literal $$ in the document resolves to one dollar, then escapes back
-	// to $$ so the target re-parse recovers the single dollar.
-	res = renderOne(t, "v: a$$b\n", env)
-	if want := "v: a$$b\n"; string(res.Rendered) != want {
-		t.Errorf("Rendered = %q, want %q", res.Rendered, want)
+	if strings.Contains(msg, "resolved-secret") {
+		t.Errorf("error = %q, want no resolved value in the message", msg)
 	}
 }
 
-func TestRenderEscapeInvariant(t *testing.T) {
+// TestRenderNestedWordsResolveRecursively covers AR-1 and F4: a reference
+// inside a default, alternative, or required word resolves recursively exactly
+// as the engine does, and every name inside the word is recorded.
+func TestRenderNestedWordsResolveRecursively(t *testing.T) {
+	env := map[string]string{"TAG": "3.19", "OTHER": "o", "SET": "real"}
+	res := renderOne(t, "v: ${UNSET:-x$TAG}\n", env)
+	if got := string(res.Rendered); got != "v: x3.19\n" {
+		t.Errorf("Rendered = %q, want %q", got, "v: x3.19\n")
+	}
+	if got := strings.Join(res.Referenced, ","); got != "TAG,UNSET" {
+		t.Errorf("Referenced = %q, want the word name recorded too", got)
+	}
+	res = renderOne(t, "v: ${UNSET:-${OTHER}}\n", env)
+	if got := string(res.Rendered); got != "v: o\n" {
+		t.Errorf("Rendered = %q, want %q", got, "v: o\n")
+	}
+	if got := strings.Join(res.Referenced, ","); got != "OTHER,UNSET" {
+		t.Errorf("Referenced = %q, want the nested name recorded", got)
+	}
+	// A set variable short-circuits the word's value, but the engine still
+	// interpolates and warns on the word, which the scan mirrors.
+	res = renderOne(t, "v: ${SET:-x$UNSET}\n", env)
+	if got := string(res.Rendered); got != "v: real\n" {
+		t.Errorf("Rendered = %q, want %q", got, "v: real\n")
+	}
+	if len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "UNSET") {
+		t.Errorf("warnings = %v, want the engine-matching word warning", res.Warnings)
+	}
+}
+
+// TestRenderInvalidExpressionsFailClosed covers F3: expressions the engine
+// rejects fail closed with a sanitized message that never quotes document text.
+func TestRenderInvalidExpressionsFailClosed(t *testing.T) {
 	docs := []string{
-		"v: ${DOLLAR} ${PLAIN} $$ ${UNSET:-x$y}\n",
-		"a: $PLAIN\nb: ${UNSET}\nc: $$\n",
-	}
-	env := map[string]string{"PLAIN": "p", "DOLLAR": "p@ss$w0rd$"}
-	for _, doc := range docs {
-		res := renderOne(t, doc, env)
-		rendered := string(res.Rendered)
-		// Every $ in the rendered output must be part of a $$ pair.
-		for i := 0; i < len(rendered); i++ {
-			if rendered[i] != '$' {
-				continue
-			}
-			if i+1 >= len(rendered) || rendered[i+1] != '$' {
-				t.Fatalf("Rendered %q has a lone $ at %d", rendered, i)
-			}
-			i++
-		}
-	}
-	// A resolved value with dollars must survive the deploy-time re-parse as
-	// the exact original value.
-	res := renderOne(t, "v: ${DOLLAR}\n", env)
-	if want := "v: p@ss$$w0rd$$\n"; string(res.Rendered) != want {
-		t.Errorf("Rendered = %q, want %q", res.Rendered, want)
-	}
-}
-
-func TestRenderUnsetWarnings(t *testing.T) {
-	res := renderOne(t, "a: ${MISSING}\nb: $MISSING\nc: ${MISSING:-d}\nd: ${OTHER-MISSING}\n", nil)
-	if len(res.Warnings) != 1 {
-		t.Fatalf("warnings = %v, want exactly one deduplicated warning", res.Warnings)
-	}
-	if !strings.Contains(res.Warnings[0], "MISSING") {
-		t.Errorf("warning = %q, want it to name MISSING", res.Warnings[0])
-	}
-	if strings.Contains(res.Warnings[0], "-d") {
-		t.Errorf("warning = %q, want only the variable name", res.Warnings[0])
-	}
-	// Set-but-empty is not a warning.
-	res = renderOne(t, "v: ${EMPTY}\n", map[string]string{"EMPTY": ""})
-	if len(res.Warnings) != 0 {
-		t.Errorf("warnings = %v, want none for a set-but-empty variable", res.Warnings)
-	}
-}
-
-func TestRenderReferencedCollection(t *testing.T) {
-	env := map[string]string{"B": "2"}
-	res := renderOne(t, "x: ${A}\ny: $B\nz: ${C:-d}\nw: ${A}\n", env)
-	want := "A,B,C"
-	if got := strings.Join(res.Referenced, ","); got != want {
-		t.Errorf("Referenced = %q, want sorted deduplicated %q", got, want)
-	}
-}
-
-func TestRenderReservedReferences(t *testing.T) {
-	reserved := map[string]bool{"TRUENAS_API_KEY": true}
-	env := map[string]string{"TRUENAS_API_KEY": "secret-value", "OK": "fine"}
-	docs := []string{
-		"a: ${TRUENAS_API_KEY}\n",
-		"a: $TRUENAS_API_KEY\n",
-		"a: ${TRUENAS_API_KEY:-x}\n",
+		"v: ${1TAG}\n",
+		"v: ${}\n",
+		"v: ${UNSET:=d}\n",
+		"v: ${UNSET.d}\n",
+		"v: ${UNSET:}\n",
+		"v: ${A\n",
+		"v: ${UNSET:-d\n",
 	}
 	for _, doc := range docs {
-		_, err := Render([]byte(doc), env, reserved)
-		if err == nil {
-			t.Fatalf("Render(%q) succeeded, want a reserved-variable error", doc)
+		msg := renderErr(t, doc, map[string]string{"OTHER": "o"}, nil)
+		if !strings.Contains(msg, "line 1") || !strings.Contains(msg, "invalid variable expression") {
+			t.Errorf("error = %q, want a sanitized invalid-expression error with a line", msg)
 		}
-		if !strings.Contains(err.Error(), "reserved") || !strings.Contains(err.Error(), "TRUENAS_API_KEY") {
-			t.Errorf("error = %q, want it to name the reserved variable", err.Error())
+		// The engine's InvalidTemplateError carries the matched document text;
+		// it must never be echoed.
+		if strings.Contains(msg, "${") || strings.Contains(msg, "UNSET") || strings.Contains(msg, "1TAG") {
+			t.Errorf("error = %q, want no document text echoed", msg)
 		}
-		if strings.Contains(err.Error(), "secret-value") {
-			t.Errorf("error = %q, want no resolved value in the message", err.Error())
-		}
-	}
-	// The same name is an ordinary variable when not reserved.
-	if res := renderOne(t, "a: ${TRUENAS_API_KEY}\n", env); !strings.Contains(string(res.Rendered), "secret-value") {
-		t.Errorf("Rendered = %q, want the ordinary variable to resolve", res.Rendered)
-	}
-}
-
-func TestRenderMalformedErrors(t *testing.T) {
-	cases := []struct {
-		name string
-		doc  string
-		want string
-	}{
-		{"unterminated brace", "v: ${UNSET\n", "unterminated"},
-		{"unsupported operator after colon", "v: ${UNSET:}\n", "unsupported operator"},
-		{"unterminated word", "v: ${UNSET:-d\n", "unterminated"},
-		{"empty name", "v: ${}\n", "empty name"},
-		{"unsupported operator", "v: ${UNSET:=d}\n", "unsupported operator"},
-		{"unsupported char after name", "v: ${UNSET.d}\n", "unsupported character"},
-		{"nested expression in word", "v: ${UNSET:-${OTHER}}\n", "nested"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := Render([]byte(tc.doc), map[string]string{"OTHER": "o"}, nil)
-			if err == nil {
-				t.Fatalf("Render(%q) succeeded, want an error mentioning %q", tc.doc, tc.want)
-			}
-			if !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error = %q, want it to mention %q", err.Error(), tc.want)
-			}
-			if !strings.Contains(err.Error(), "line 1") {
-				t.Errorf("error = %q, want a line number", err.Error())
-			}
-		})
 	}
 }
 
@@ -257,6 +245,227 @@ func TestRenderInvalidDollarPreserved(t *testing.T) {
 	}
 }
 
+// TestRenderSinglePassValuesStayLiteral verifies a resolved value is inserted
+// literally and then escaped, so the target re-parse never sees a new reference.
+func TestRenderSinglePassValuesStayLiteral(t *testing.T) {
+	env := map[string]string{
+		"TRAP":   "${OTHER}",
+		"DOLLAR": "p@ss$word",
+		"BARE":   "$DOLLAR",
+		"OTHER":  "should not resolve",
+	}
+	res := renderOne(t, "v: ${TRAP}\n", env)
+	if want := "v: $${OTHER}\n"; string(res.Rendered) != want {
+		t.Errorf("Rendered = %q, want %q", res.Rendered, want)
+	}
+	res = renderOne(t, "v: ${BARE}\n", env)
+	if want := "v: $$DOLLAR\n"; string(res.Rendered) != want {
+		t.Errorf("Rendered = %q, want %q", res.Rendered, want)
+	}
+	// A literal $$ in the document resolves to one dollar, then escapes back to
+	// $$ so the target re-parse recovers the single dollar.
+	res = renderOne(t, "v: a$$b\n", env)
+	if want := "v: a$$b\n"; string(res.Rendered) != want {
+		t.Errorf("Rendered = %q, want %q", res.Rendered, want)
+	}
+}
+
+// TestRenderPlainRewriteWhenUnsafe covers F1: a resolved value that would not
+// round-trip as a plain YAML string is rewritten double-quoted so the target's
+// re-parse is exact instead of silently corrupting or mistyping.
+func TestRenderPlainRewriteWhenUnsafe(t *testing.T) {
+	cases := []struct {
+		val  string
+		want string
+	}{
+		{"null", "v: \"null\"\n"},
+		{"true", "v: \"true\"\n"},
+		{"100", "v: \"100\"\n"},
+		{"0x10", "v: \"0x10\"\n"},
+		{"3.19", "v: \"3.19\"\n"},
+		{"yes", "v: \"yes\"\n"},
+		{"a: b", "v: \"a: b\"\n"},
+		{"#x", "v: \"#x\"\n"},
+		{" x", "v: \" x\"\n"},
+		{"x ", "v: \"x \"\n"},
+		{"&anc", "v: \"&anc\"\n"},
+		{"x\ny", "v: \"x\\ny\"\n"},
+		// Safe plain values stay plain.
+		{"a b:c\"d", "v: a b:c\"d\n"},
+		{"p@ss$w0rd", "v: p@ss$$w0rd\n"},
+		{"nginx:3.19", "v: nginx:3.19\n"},
+	}
+	for _, tc := range cases {
+		got := string(renderOne(t, "v: ${VAL}\n", map[string]string{"VAL": tc.val}).Rendered)
+		if got != tc.want {
+			t.Errorf("Render(VAL=%q) = %q, want %q", tc.val, got, tc.want)
+		}
+	}
+}
+
+// TestRenderQuotedScalarsCanonical verifies quoted scalars are re-encoded
+// canonically in their own style, preserving the author's quoting choice.
+func TestRenderQuotedScalarsCanonical(t *testing.T) {
+	env := map[string]string{"PASS": "p@ss$w0rd", "A": "1"}
+	cases := []struct {
+		doc  string
+		want string
+	}{
+		{"token: \"${PASS}\"\n", "token: \"p@ss$$w0rd\"\n"},
+		{"token: '${PASS}'\n", "token: 'p@ss$$w0rd'\n"},
+		{"v: \"a\\\\b ${A}\"\n", "v: \"a\\\\b 1\"\n"},
+		{"v: 'it''s ${A}'\n", "v: 'it''s 1'\n"},
+		{"v: \"dq ${PASS}\"\n", "v: \"dq p@ss$$w0rd\"\n"},
+	}
+	for _, tc := range cases {
+		if got := string(renderOne(t, tc.doc, env).Rendered); got != tc.want {
+			t.Errorf("Render(%q) = %q, want %q", tc.doc, got, tc.want)
+		}
+	}
+}
+
+// TestRenderFailClosedContexts verifies references in value syntax the
+// boundary does not re-serialize are rejected before any bytes are produced.
+func TestRenderFailClosedContexts(t *testing.T) {
+	env := map[string]string{"A": "1"}
+	cases := []struct {
+		doc  string
+		want string
+	}{
+		{"v: |\n  ${A}\n", "block scalar references are not supported"},
+		{"v: >-\n  ${A}\n", "block scalar references are not supported"},
+		{"v: !!str ${A}\n", "tagged scalar references are not supported"},
+		{"v: multi\n  line ${A}\n", "multi-line plain scalar references are not supported"},
+	}
+	for _, tc := range cases {
+		msg := renderErr(t, tc.doc, env, nil)
+		if !strings.Contains(msg, tc.want) {
+			t.Errorf("error = %q, want it to mention %q", msg, tc.want)
+		}
+	}
+	// The same shapes without a reference are preserved verbatim.
+	for _, doc := range []string{"v: |\n  plain\n", "v: >-\n  folded\n", "v: !!str tagged\n", "v: multi\n  line\n"} {
+		if got := string(renderOne(t, doc, env).Rendered); got != doc {
+			t.Errorf("Render(%q) = %q, want byte-identical (no reference)", doc, got)
+		}
+	}
+	// Invalid YAML fails closed before any bytes are produced.
+	msg := renderErr(t, "v: [unclosed\n", env, nil)
+	if !strings.Contains(msg, "not valid YAML") {
+		t.Errorf("error = %q, want the invalid-YAML refusal", msg)
+	}
+}
+
+// TestRenderKeysCommentsAliasesUntouched verifies the parse-before-interpolate
+// boundary: only string values are interpolated, never keys, comments, or aliases.
+func TestRenderKeysCommentsAliasesUntouched(t *testing.T) {
+	env := map[string]string{"A": "1"}
+	// A reference in a key is never interpolated.
+	doc := "${A}: v\n"
+	if got := string(renderOne(t, doc, env).Rendered); got != doc {
+		t.Errorf("Render(%q) = %q, want the key untouched", doc, got)
+	}
+	if res := renderOne(t, doc, env); len(res.Referenced) != 0 {
+		t.Errorf("Referenced = %v, want no reference from a key", res.Referenced)
+	}
+	// A reference in a comment is never interpolated.
+	doc = "# ${A}\nv: b\n"
+	if got := string(renderOne(t, doc, env).Rendered); got != doc {
+		t.Errorf("Render(%q) = %q, want the comment untouched", doc, got)
+	}
+	// Anchors are preserved; the anchored value is rendered once.
+	res := renderOne(t, "v: &anc ${A}\n", env)
+	if got := string(res.Rendered); got != "v: &anc \"1\"\n" {
+		t.Errorf("Rendered = %q, want the anchor preserved", got)
+	}
+	res = renderOne(t, "v: &anc \"dq ${A}\"\n", env)
+	if got := string(res.Rendered); got != "v: &anc \"dq 1\"\n" {
+		t.Errorf("Rendered = %q, want the anchored quoted value rendered", got)
+	}
+	// An alias node is never interpolated; it keeps referencing its anchor.
+	doc = "a: &anc v\nb: *anc\n"
+	if got := string(renderOne(t, doc, env).Rendered); got != doc {
+		t.Errorf("Render(%q) = %q, want the alias untouched", doc, got)
+	}
+}
+
+func TestRenderReservedReferences(t *testing.T) {
+	reserved := map[string]bool{"TRUENAS_API_KEY": true}
+	env := map[string]string{"TRUENAS_API_KEY": "secret-value", "OK": "fine", "OTHER": "o"}
+	docs := []string{
+		"a: ${TRUENAS_API_KEY}\n",
+		"a: $TRUENAS_API_KEY\n",
+		"a: ${TRUENAS_API_KEY:-x}\n",
+		"a: ${OTHER:+x$TRUENAS_API_KEY}\n",
+		"a: ${TRUENAS_API_KEY:?${OK}}\n",
+		// A reserved name inside an unbalanced-brace word is still caught.
+		"a: ${OK:-{x$TRUENAS_API_KEY}}\n",
+	}
+	for _, doc := range docs {
+		msg := renderErr(t, doc, env, reserved)
+		if !strings.Contains(msg, "reserved") || !strings.Contains(msg, "TRUENAS_API_KEY") {
+			t.Errorf("error = %q, want it to name the reserved variable", msg)
+		}
+		if strings.Contains(msg, "secret-value") {
+			t.Errorf("error = %q, want no resolved value in the message", msg)
+		}
+	}
+	// The same name is an ordinary variable when not reserved.
+	if res := renderOne(t, "a: ${TRUENAS_API_KEY}\n", env); !strings.Contains(string(res.Rendered), "secret-value") {
+		t.Errorf("Rendered = %q, want the ordinary variable to resolve", res.Rendered)
+	}
+}
+
+// TestRenderUnbalancedBraceRecovery verifies the scan over-records references
+// in expressions whose braces are unbalanced, so reserved detection and
+// redaction stay complete even when the engine's greedy match resolves them.
+func TestRenderUnbalancedBraceRecovery(t *testing.T) {
+	res := renderOne(t, "v: ${A:-{}}\n", nil)
+	if got := strings.Join(res.Referenced, ","); got != "A" {
+		t.Errorf("Referenced = %q, want the leading name recovered", got)
+	}
+	res = renderOne(t, "v: ${A:-$X{}}\n", map[string]string{"A": "set"})
+	if got := strings.Join(res.Referenced, ","); got != "A,X" {
+		t.Errorf("Referenced = %q, want the word name recovered too", got)
+	}
+	// A reserved reference behind an unbalanced expression is still a hard error.
+	msg := renderErr(t, "v: ${A:-{}} $TRUENAS_API_KEY\n", map[string]string{"TRUENAS_API_KEY": "secret-value"}, map[string]bool{"TRUENAS_API_KEY": true})
+	if !strings.Contains(msg, "reserved") {
+		t.Errorf("error = %q, want a reserved error for the trailing reference", msg)
+	}
+}
+
+func TestRenderFlowContexts(t *testing.T) {
+	env := map[string]string{"A": "3.19", "PASS": "p@ss$w0rd"}
+	cases := []struct {
+		doc  string
+		want string
+	}{
+		{"env: [$A, b]\n", "env: [\"3.19\", b]\n"},
+		{"env: [\"E1=${PASS}\"]\n", "env: [\"E1=p@ss$$w0rd\"]\n"},
+		{"x: {a: $A}\n", "x: {a: \"3.19\"}\n"},
+	}
+	for _, tc := range cases {
+		if got := string(renderOne(t, tc.doc, env).Rendered); got != tc.want {
+			t.Errorf("Render(%q) = %q, want %q", tc.doc, got, tc.want)
+		}
+	}
+}
+
+func TestRenderCRLFAndUnicode(t *testing.T) {
+	env := map[string]string{"A": "1"}
+	// A CRLF terminator is preserved; the value is rendered and re-parsed.
+	got := string(renderOne(t, "v: ${A}\r\n", env).Rendered)
+	if got != "v: \"1\"\r\n" {
+		t.Errorf("Rendered = %q, want %q", got, "v: \"1\"\r\n")
+	}
+	// A multi-byte key shifts byte columns; the rune-column mapping locates it.
+	got = string(renderOne(t, "kéy: ${A}\n", env).Rendered)
+	if got != "kéy: \"1\"\n" {
+		t.Errorf("Rendered = %q, want %q", got, "kéy: \"1\"\n")
+	}
+}
+
 func TestRenderLineNumbers(t *testing.T) {
 	_, err := Render([]byte("services:\n  web:\n    image: ${UNSET:?need}\n"), nil, nil)
 	if err == nil {
@@ -267,17 +476,12 @@ func TestRenderLineNumbers(t *testing.T) {
 	}
 }
 
-func TestRenderSpecialCharactersAndUnicode(t *testing.T) {
-	env := map[string]string{
-		"VAL":  "a b:c\"d'é\ne",
-		"UNIC": "pässwörd ✓",
-	}
-	res := renderOne(t, "v: ${VAL}\nu: ${UNIC}\n", env)
-	if !strings.Contains(string(res.Rendered), "a b:c\"d'é\ne") {
-		t.Errorf("Rendered = %q, want the embedded newline preserved", res.Rendered)
-	}
-	if !strings.Contains(string(res.Rendered), "pässwörd ✓") {
-		t.Errorf("Rendered = %q, want the unicode value preserved", res.Rendered)
+func TestRenderReferencedSortedDeduped(t *testing.T) {
+	env := map[string]string{"A": "1", "B": "2"}
+	res := renderOne(t, "x: ${A}\ny: $B\nz: ${C:-d}\nw: ${A}\n", env)
+	want := "A,B,C"
+	if got := strings.Join(res.Referenced, ","); got != want {
+		t.Errorf("Referenced = %q, want sorted deduplicated %q", got, want)
 	}
 }
 
@@ -302,8 +506,8 @@ func TestRenderNilInputs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render with nil env: %v", err)
 	}
-	if string(res.Rendered) != "v: \n" {
-		t.Errorf("Rendered = %q, want the empty value", res.Rendered)
+	if string(res.Rendered) != "v: \"\"\n" {
+		t.Errorf("Rendered = %q, want the present-but-empty form", res.Rendered)
 	}
 	if len(res.Warnings) != 1 {
 		t.Errorf("warnings = %v, want one unset warning", res.Warnings)
@@ -323,5 +527,21 @@ func TestFromEnv(t *testing.T) {
 	}
 	if len(FromEnv(nil)) != 0 {
 		t.Error("FromEnv(nil) must return an empty map")
+	}
+}
+
+func TestEscapeDollars(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"plain", "plain"},
+		{"a$b", "a$$b"},
+		{"$", "$$"},
+		{"$$", "$$$$"},
+		{"p@ss$w0rd$x", "p@ss$$w0rd$$x"},
+	}
+	for _, tc := range cases {
+		if got := EscapeDollars(tc.in); got != tc.want {
+			t.Errorf("EscapeDollars(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }

@@ -541,13 +541,21 @@ func interpEnvFrom(environ func() []string) map[string]string {
 }
 
 // referencedValues returns the resolved values of the named variables so the
-// outcome printer can redact them alongside the API credentials. Empty values
-// are skipped: they redact nothing.
+// outcome printer can redact them alongside the API credentials. Each value is
+// added in both its raw form and its dollar-escaped form, because the rendered
+// document stores the escaped form and an upstream error can echo either one;
+// a raw-only set would miss the escaped bytes the stored file actually carries.
+// Empty values are skipped: they redact nothing.
 func referencedValues(env map[string]string, names []string) []string {
 	var values []string
 	for _, name := range names {
-		if value, ok := env[name]; ok && value != "" {
-			values = append(values, value)
+		value, ok := env[name]
+		if !ok || value == "" {
+			continue
+		}
+		values = append(values, value)
+		if escaped := interp.EscapeDollars(value); escaped != value {
+			values = append(values, escaped)
 		}
 	}
 	return values
