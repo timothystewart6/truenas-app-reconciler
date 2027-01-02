@@ -50,9 +50,16 @@ type fakeClient struct {
 
 	// mkdirErr, when set, is returned by MkdirProtected.
 	mkdirErr error
+	// setPermErr, when set, is returned by SetPerm.
+	setPermErr error
 	// protectNoStick paths leave the file mode unchanged on ProtectFile,
 	// reproducing a chmod that did not land.
 	protectNoStick map[string]bool
+	// setPermNoStick paths leave the file mode unchanged on SetPerm.
+	setPermNoStick map[string]bool
+	// statUIDs overrides the owner uid Stat reports for a path, modeling a
+	// foreign-owned destination. The default is 0 (root-owned).
+	statUIDs map[string]uint32
 	// writeMode overrides the mode WriteFile leaves behind (default 0600,
 	// the middleware's post-write chmod), so tests can reproduce a write
 	// whose protection did not stick.
@@ -120,6 +127,8 @@ func newFakeClient() *fakeClient {
 		statTypes:      map[string]string{},
 		statACLs:       map[string]bool{},
 		protectNoStick: map[string]bool{},
+		setPermNoStick: map[string]bool{},
+		statUIDs:       map[string]uint32{},
 		writeMode:      map[string]uint32{},
 		createState:    truenas.AppStateRunning,
 		redeployState:  truenas.AppStateRunning,
@@ -352,6 +361,9 @@ func (f *fakeClient) Stat(ctx context.Context, path string) (*truenas.FileStat, 
 		return nil, fmt.Errorf("fake: Path %s not found: %w", path, truenas.ErrNotFound)
 	}
 	st := &truenas.FileStat{Type: "FILE", Mode: 0o600, Realpath: path}
+	if uid, ok := f.statUIDs[path]; ok {
+		st.UID = uid
+	}
 	if m, ok := f.fileModes[path]; ok {
 		st.Mode = m
 	}
@@ -395,6 +407,28 @@ func (f *fakeClient) ProtectFile(ctx context.Context, path string, appendExistin
 	}
 	if !f.protectNoStick[path] {
 		f.fileModes[path] = 0o600
+	}
+	f.mu.Unlock()
+	return f.newJob(truenas.JobSuccess, ""), nil
+}
+
+// SetPerm reproduces filesystem.setperm: a job that applies the requested
+// mode to the stored file without touching its content. setPermErr injects a
+// call failure; setPermNoStick reproduces a chmod that did not land.
+func (f *fakeClient) SetPerm(ctx context.Context, path, mode string) (truenas.JobHandle, error) {
+	f.record("SetPerm:" + path + ":" + mode)
+	f.block()
+	if f.setPermErr != nil {
+		return truenas.JobHandle{}, f.setPermErr
+	}
+	f.mu.Lock()
+	if !f.setPermNoStick[path] {
+		switch mode {
+		case "0600":
+			f.fileModes[path] = 0o600
+		case "0644":
+			f.fileModes[path] = 0o644
+		}
 	}
 	f.mu.Unlock()
 	return f.newJob(truenas.JobSuccess, ""), nil

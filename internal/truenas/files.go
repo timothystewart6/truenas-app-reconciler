@@ -129,19 +129,24 @@ func (c *Client) putFile(ctx context.Context, path string, r io.Reader, appendEx
 }
 
 // FileStat is the filesystem metadata subset the reconciler's write-protection
-// policy consumes. It never carries file content. Mode is the raw st_mode
-// bits; callers mask S_IMODE themselves.
+// policy consumes. It never carries file content. Mode holds only the POSIX
+// permission bits (st_mode & 0o777). UID is the owner user id: TrueNAS
+// middleware file operations run as root, so a managed destination that is not
+// root-owned fails the protection policy closed.
 type FileStat struct {
 	Type     string // FILE | DIRECTORY | SYMLINK | OTHER
 	Mode     uint32
+	UID      uint32
 	Realpath string
-	ACL      bool // an NFSv4 ACL is present on the entry
+	ACL      bool // an extended ACL is present on the entry
 }
 
 // Stat returns filesystem metadata for path via filesystem.stat. A missing
 // path maps to ErrNotFound, scoped to the structured ENOENT errname so
-// unrelated failures never read as absent. It requires FULL_ADMIN through the
-// transfer identity, like the other file operations.
+// unrelated failures never read as absent. The deployed stat requires
+// FILESYSTEM_ATTRS_READ (subsumed by the FULL_ADMIN transfer identity); it is
+// the evidence source for the protection gates: type, mode, uid, realpath,
+// and the acl presence flag.
 func (c *Client) Stat(ctx context.Context, path string) (*FileStat, error) {
 	if path == "" || !strings.HasPrefix(path, "/") {
 		return nil, fmt.Errorf("truenas: file path must be absolute")
@@ -156,6 +161,7 @@ func (c *Client) Stat(ctx context.Context, path string) (*FileStat, error) {
 	var st struct {
 		Type     string `json:"type"`
 		Mode     int    `json:"mode"`
+		UID      int    `json:"uid"`
 		Realpath string `json:"realpath"`
 		ACL      bool   `json:"acl"`
 	}
@@ -165,7 +171,7 @@ func (c *Client) Stat(ctx context.Context, path string) (*FileStat, error) {
 	}
 	// st_mode carries the POSIX file-type bits plus the permission bits;
 	// expose only the permission bits so callers can compare modes directly.
-	return &FileStat{Type: st.Type, Mode: uint32(st.Mode) & 0o777, Realpath: st.Realpath, ACL: st.ACL}, nil
+	return &FileStat{Type: st.Type, Mode: uint32(st.Mode) & 0o777, UID: uint32(st.UID), Realpath: st.Realpath, ACL: st.ACL}, nil
 }
 
 // MkdirProtected creates a directory with mode 0700 and raise_chmod_error.
@@ -193,6 +199,41 @@ func (c *Client) MkdirProtected(ctx context.Context, path string) error {
 		return nil
 	}
 	return err
+}
+
+// SetPerm tightens or adjusts an existing path's permissions through the
+// supported filesystem.setperm API: a dedicated, pre-write chmod that never
+// touches file content, unlike filesystem.put which applies its mode only
+// after the body is on disk. Ownership is never changed (uid/gid stay unset),
+// stripacl is never requested, so a non-trivial ACL fails the call closed
+// instead of being stripped, and the server restricts paths to /mnt/ by
+// realpath. It requires FILESYSTEM_ATTRS_WRITE (subsumed by the FULL_ADMIN
+// transfer identity) and runs as a serialized perm_change job: the caller must
+// WaitJob and then re-Stat to confirm the mode landed before treating the
+// destination as protected.
+func (c *Client) SetPerm(ctx context.Context, path, mode string) (JobHandle, error) {
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return JobHandle{}, fmt.Errorf("truenas: file path must be absolute")
+	}
+	raw, err := c.transfer.call(ctx, "filesystem.setperm", []any{
+		map[string]any{
+			"path": path,
+			"mode": mode,
+			"options": map[string]any{
+				"recursive": false,
+				"stripacl":  false,
+			},
+		},
+	})
+	if err != nil {
+		return JobHandle{}, err
+	}
+	var jobID int
+	if err := json.Unmarshal(raw, &jobID); err != nil {
+		// The reply is untrusted server content; never echo it.
+		return JobHandle{}, errors.New("truenas: filesystem.setperm: unexpected job id")
+	}
+	return JobHandle{ID: jobID, owner: jobOwnerTransfer}, nil
 }
 
 // ReadFile streams the content of a dataset path via the supported download

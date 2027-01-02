@@ -586,9 +586,9 @@ func TestRunCrashedUnjudgedFailsClosed(t *testing.T) {
 
 // TestRunWriteProtectionTightensWorldReadableDestination proves the
 // protection flow end to end on a synthetic non-secret deploy: a drifted
-// world-readable destination is tightened with an empty-body protected put
-// (mode 0600, append) before the content put, and the run finishes with the
-// destination at 0600.
+// world-readable destination is tightened with the dedicated filesystem
+// .setperm chmod (mode "0600", content untouched) before the content put,
+// and the run finishes with the destination at 0600.
 func TestRunWriteProtectionTightensWorldReadableDestination(t *testing.T) {
 	f := newFakeMiddleware(t)
 	convergedApp(t, f)
@@ -604,32 +604,39 @@ func TestRunWriteProtectionTightensWorldReadableDestination(t *testing.T) {
 	if !strings.Contains(stdout.String(), "converged") {
 		t.Errorf("stdout = %q, want a converged outcome", stdout.String())
 	}
-	puts := f.putRecords()
-	var protectIdx, contentIdx = -1, -1
-	for i, p := range puts {
-		if p.path != testDest {
-			continue
-		}
-		if p.append && p.bodyLen == 0 && protectIdx < 0 {
-			protectIdx = i
-		}
-		if !p.append && p.bodyLen > 0 && contentIdx < 0 {
+	contentIdx := -1
+	for i, p := range f.putRecords() {
+		if p.path == testDest && !p.append && p.bodyLen > 0 {
 			contentIdx = i
+			break
 		}
-	}
-	if protectIdx < 0 {
-		t.Fatalf("no empty-body protected put for the destination: %+v", puts)
 	}
 	if contentIdx < 0 {
-		t.Fatalf("no content put for the destination: %+v", puts)
+		t.Fatalf("no content put for the destination: %+v", f.putRecords())
 	}
-	if protectIdx > contentIdx {
-		t.Error("destination was not tightened before the content put")
+	// The dedicated pre-write chmod must run before the content put, and no
+	// content-path put may carry the tightening (empty-body append stays out
+	// of the content flow).
+	var permIdx = -1
+	for i, pc := range f.permChangesSeen() {
+		if pc.path == testDest {
+			if pc.mode != "0600" {
+				t.Errorf("setperm mode = %q, want \"0600\"", pc.mode)
+			}
+			if permIdx < 0 {
+				permIdx = i
+			}
+		}
 	}
-	if mode := puts[protectIdx].mode; mode != 0o600 {
-		t.Errorf("protect put mode = %o, want 0600", mode)
+	if permIdx < 0 {
+		t.Fatalf("no filesystem.setperm tightening recorded: %+v", f.permChangesSeen())
 	}
-	if mode := puts[contentIdx].mode; mode != 0o600 {
+	for _, p := range f.putRecords() {
+		if p.path == testDest && p.append {
+			t.Error("content flow must tighten via setperm, not an append put")
+		}
+	}
+	if mode := f.putRecords()[contentIdx].mode; mode != 0o600 {
 		t.Errorf("content put mode = %o, want 0600", mode)
 	}
 	if got := f.fileMode(testDest); got != 0o600 {

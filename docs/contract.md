@@ -351,33 +351,72 @@ behavior:
   window lands at 0644. A requested mode is also applied after the write, so
   it RELAXES a pre-existing 0600 file back to 0644; `mode: null` would skip
   the chmod entirely and preserve an existing mode.
-- No supported API pre-establishes a restrictive FILE mode before content:
-  put's mode is post-write, `file_receive` is private, and 25.10's filesystem
-  plugin has no chmod/chown. The supported pre-establishment is directory
-  level: `filesystem.mkdir` accepts an octal `mode`, creates the directory
-  with `raise_chmod_error`, and removes a new directory whose chmod failed, so
-  the directory either exists protected or not at all. It also restricts
-  creation to `/mnt/` by realpath.
-- The reconciler's flow per managed write: `Stat` the destination (fail
-  closed on any non-ENOENT error); when missing, `MkdirProtected` the parent
-  at 0700 and `ProtectFile` an empty 0600 file, both Stat-verified; when
-  present, refuse anything that is not a regular file, resolves by realpath to
-  elsewhere, or carries an NFSv4 ACL (put never touches ACLs, and inherited
-  ACEs can expose beyond POSIX mode); then pre-tighten with an empty-body
-  `ProtectFile` append when the existing mode exposes bits beyond the owner,
-  re-Stat-verify, and only then upload the content and Stat-verify the
-  post-write mode. A chmod that did not land fails the pass instead of
-  reporting success.
+- The base `filesystem` plugin has no chmod/chown method, but the deployed
+  ACL plugin (`filesystem_/acl.py`) exposes stable API methods that fill the
+  pre-write gate: `filesystem.setperm` (FILESYSTEM_ATTRS_WRITE, `@job` under
+  the serialized `perm_change` lock) applies `os.chmod` directly to an
+  existing path and never touches content; it takes an octal-string `mode`,
+  leaves ownership unchanged when `uid`/`gid`/`user`/`group` stay unset,
+  fails closed when a non-trivial ACL is present unless `stripacl` is
+  requested (this client never requests it), rejects mode 0, and restricts
+  paths to `/mnt/` by realpath (excluding `.zfs` control dirs, pool
+  mountpoints, locked datasets, and read-only datasets).
+  `filesystem.getacl` (FILESYSTEM_ATTRS_READ) returns the ACL type, a
+  `trivial` flag, and the entries for detailed ACL inspection;
+  `filesystem.chown` (FILESYSTEM_ATTRS_WRITE) exists but this client never
+  changes ownership. `filesystem.file_receive` remains private and unused.
+- Directory-level pre-establishment: `filesystem.mkdir` accepts an octal
+  `mode`, creates the directory with `raise_chmod_error`, and removes a new
+  directory whose chmod failed, so the directory either exists protected or
+  not at all. It also restricts creation to `/mnt/` by realpath. The
+  reconciler never chmods an EXISTING app directory: tightening whole app
+  dirs to 0700 can break workloads, so existing directories keep their mode
+  and the file itself carries the protection.
+- The reconciler's flow per managed write is the scoped two-step file
+  approach, `Stat`-gated at every step: `Stat` the destination (fail closed
+  on any non-ENOENT error); when missing, `MkdirProtected` the parent at 0700
+  and `ProtectFile` an empty 0600 file, both Stat-verified before any payload;
+  when present, refuse anything that is not a regular file, resolves by
+  realpath to elsewhere, is not root-owned (middleware file operations run as
+  root, so a foreign owner contradicts the expected write path), or carries
+  an extended ACL (put never touches ACLs, no stripping is ever requested,
+  and inherited ACEs can expose beyond POSIX mode); then tighten with
+  `SetPerm` (`filesystem.setperm`, mode "0600", content untouched) when the
+  existing mode exposes bits beyond the owner, re-Stat-verify the landed
+  mode, and only then upload the content and Stat-verify the post-write mode.
+  A chmod that did not land fails the pass instead of reporting success.
+- Evidence and gates: `filesystem.stat` provides every gate input — `type`,
+  `mode`, `uid`, `acl` (extended-ACL presence), and `realpath`. The `acl`
+  flag is the effective-ACL evidence the policy consumes; `getacl` remains
+  available for detailed verification but the policy refuses on ANY ACL
+  presence rather than judging triviality. When stat evidence is unavailable
+  the flow fails closed and never claims the destination secure.
+- Preserved behavior: a converged destination is a true no-op (no writes, no
+  protection calls), an already-protected file is left byte- and mode-identical
+  across retries, and a rollback to a different desired version reuses the same
+  verified flow. Unmanaged and externally managed files are never touched.
+
+Trusted-parent and race bounds: middleware file operations run as root, and
+every managed destination is verified root-owned. A root-owned parent
+directory (0700 for newly created ones, the existing 755 app dirs otherwise)
+is writable only by root, so no non-root process can swap or write the
+destination during the put window; the realpath gate rejects symlink
+indirection. The residual TOCTOU lies inside the root trust boundary: a
+compromised root process could still interpose, and no public API can make
+put itself mode-atomic.
 
 Residual: a brand-new destination still has the middleware's new-file window
-(0644 content-on-disk before the chmod) when its parent could not be created
-at 0700, and the window itself is not closable through the public API. The
-0700 parent blocks traversal during the window; this residual is documented
-per acceptance and cannot be removed without a mode-safe server-side write.
+(0644 content-on-disk before the post-write chmod). The empty pre-create and
+the 0700 parent mean that window carries no secret bytes and is unreachable
+by non-root processes, but it is not closable through the public API. A
+follow-up mode-remediation pass (stat plus tighten for equal-content
+destinations) is tracked separately; drift detection is content-only, so a
+converged file that was exposed out-of-band is not tightened until its next
+write.
 
 `filesystem.stat` replies carry `type`, `mode` (POSIX st_mode, including the
 file-type bits), `uid`, `gid`, `acl`, and `realpath`. The client exposes only
-the permission bits (`st_mode & 0o777`) in `FileStat`.
+the permission bits (`st_mode & 0o777`) plus `UID` in `FileStat`.
 
 `filesystem.mkdir` is single-arguments on this middleware (`{"path": ...,
 "options": {"mode": "0700", "raise_chmod_error": true}}`) and returns EEXIST
@@ -402,8 +441,8 @@ Package `internal/truenas`:
   `RedeployApp(ctx, name)`, `StartApp(ctx, name)`, `StopApp(ctx, name)`
 - `Job(ctx, handle)`, `WaitJob(ctx, handle)`, `Abort(ctx, handle)`
 - `WriteFile(ctx, path, reader)`, `ReadFile(ctx, path)`, `Stat(ctx, path)`
-  (`*FileStat{Type, Mode, Realpath, ACL}`), `MkdirProtected(ctx, path)`,
-  `ProtectFile(ctx, path, appendExisting)`
+  (`*FileStat{Type, Mode, UID, Realpath, ACL}`), `MkdirProtected(ctx, path)`,
+  `ProtectFile(ctx, path, appendExisting)`, `SetPerm(ctx, path, mode)`
 
 Credentials are injected by the caller, never logged. TLS verification is on
 by default for both HTTPS and WSS; `Config.TLSConfig` applies to both. One

@@ -390,6 +390,14 @@ func (g *mutationGate) ProtectFile(ctx context.Context, path string, appendExist
 	})
 }
 
+func (g *mutationGate) SetPerm(ctx context.Context, path, mode string) (truenas.JobHandle, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.dispatchAndWait(ctx, func() (truenas.JobHandle, error) {
+		return g.inner.SetPerm(ctx, path, mode)
+	})
+}
+
 // MkdirProtected is a synchronous middleware call (no job), so the gate
 // serializes it directly instead of dispatching a job handle.
 func (g *mutationGate) MkdirProtected(ctx context.Context, path string) error {

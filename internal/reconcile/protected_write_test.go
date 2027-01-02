@@ -68,19 +68,22 @@ func TestReconcileDriftedWorldReadableFileIsPreTightenedBeforeWrite(t *testing.T
 	if got := fileMode(f, testPath); got != 0o600 {
 		t.Errorf("final mode = %o, want 0600", got)
 	}
-	protectIdx := firstExactIndex(f, "ProtectFile:"+testPath+":append")
+	setPermIdx := firstExactIndex(f, "SetPerm:"+testPath+":0600")
 	writeIdx := firstExactIndex(f, "WriteFile:"+testPath)
-	if protectIdx < 0 {
-		t.Fatal("no empty-body protected write was recorded")
+	if setPermIdx < 0 {
+		t.Fatal("no filesystem.setperm tightening was recorded")
 	}
 	if writeIdx < 0 {
 		t.Fatal("WriteFile was not recorded")
 	}
-	if protectIdx > writeIdx {
+	if setPermIdx > writeIdx {
 		t.Error("destination was not tightened before the content write")
 	}
+	if firstExactIndex(f, "ProtectFile:"+testPath+":append") >= 0 {
+		t.Error("existing destination must tighten via setperm, not a content-path put")
+	}
 	if firstExactIndex(f, "ProtectFile:"+testPath+":create") >= 0 {
-		t.Error("existing destination must use append, never create")
+		t.Error("existing destination must never use create")
 	}
 }
 
@@ -150,7 +153,7 @@ func TestReconcileProtectChmodFailureRefusesWrite(t *testing.T) {
 	f, rec := ownedFixture(t)
 	f.setFile(testPath, driftedCompose)
 	f.setFileMode(testPath, 0o644)
-	f.protectNoStick[testPath] = true
+	f.setPermNoStick[testPath] = true
 
 	_, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
 	if err == nil {
@@ -182,7 +185,7 @@ func TestReconcileACLFileRefusesWrite(t *testing.T) {
 	if !strings.Contains(err.Error(), "ACL") {
 		t.Errorf("error = %v, want an ACL diagnostic", err)
 	}
-	if hasExactCall(f, "ProtectFile:"+testPath+":append") || hasExactCall(f, "ProtectFile:"+testPath+":create") || hasExactCall(f, "WriteFile:"+testPath) {
+	if hasExactCall(f, "SetPerm:"+testPath+":0600") || hasExactCall(f, "ProtectFile:"+testPath+":append") || hasExactCall(f, "ProtectFile:"+testPath+":create") || hasExactCall(f, "WriteFile:"+testPath) {
 		t.Error("no mutation was allowed past the refusal")
 	}
 	if string(f.files[testPath]) != string(driftedCompose) {
@@ -205,7 +208,7 @@ func TestReconcileSymlinkDestinationRefusesWrite(t *testing.T) {
 	if !strings.Contains(err.Error(), "symlink") {
 		t.Errorf("error = %v, want a symlink diagnostic", err)
 	}
-	if hasExactCall(f, "ProtectFile:"+testPath+":append") || hasExactCall(f, "ProtectFile:"+testPath+":create") || hasExactCall(f, "WriteFile:"+testPath) {
+	if hasExactCall(f, "SetPerm:"+testPath+":0600") || hasExactCall(f, "ProtectFile:"+testPath+":append") || hasExactCall(f, "ProtectFile:"+testPath+":create") || hasExactCall(f, "WriteFile:"+testPath) {
 		t.Error("no mutation was allowed past the refusal")
 	}
 }
@@ -224,7 +227,7 @@ func TestReconcileNonFileDestinationRefusesWrite(t *testing.T) {
 	if !strings.Contains(err.Error(), "not a regular file") {
 		t.Errorf("error = %v, want a regular-file diagnostic", err)
 	}
-	if hasExactCall(f, "ProtectFile:"+testPath+":append") || hasExactCall(f, "ProtectFile:"+testPath+":create") || hasExactCall(f, "WriteFile:"+testPath) {
+	if hasExactCall(f, "SetPerm:"+testPath+":0600") || hasExactCall(f, "ProtectFile:"+testPath+":append") || hasExactCall(f, "ProtectFile:"+testPath+":create") || hasExactCall(f, "WriteFile:"+testPath) {
 		t.Error("no mutation was allowed past the refusal")
 	}
 }
@@ -244,6 +247,50 @@ func TestReconcilePostWriteModeCheckFailsPass(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not protected after write") {
 		t.Errorf("error = %v, want a post-write protection diagnostic", err)
+	}
+}
+
+// TestReconcileSetPermFailureRefusesWrite covers the tightening gate: when
+// filesystem.setperm fails (for example a non-trivial ACL blocks it), the
+// pass aborts before any content is uploaded and leaves the bytes untouched.
+func TestReconcileSetPermFailureRefusesWrite(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.setFile(testPath, driftedCompose)
+	f.setFileMode(testPath, 0o644)
+	f.setPermErr = errors.New("non-trivial ACL present; option stripacl required")
+
+	_, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected a refusal when setperm failed")
+	}
+	if !strings.Contains(err.Error(), "protect destination") {
+		t.Errorf("error = %v, want a protect-destination diagnostic", err)
+	}
+	if hasExactCall(f, "WriteFile:"+testPath) {
+		t.Error("content was uploaded despite the failed tightening")
+	}
+	if string(f.files[testPath]) != string(driftedCompose) {
+		t.Error("destination content changed despite the refusal")
+	}
+}
+
+// TestReconcileForeignOwnedFileRefusesWrite covers the ownership gate: a
+// destination whose stat reports a non-root owner contradicts the expected
+// middleware write path, so the pass refuses instead of claiming protection.
+func TestReconcileForeignOwnedFileRefusesWrite(t *testing.T) {
+	f, rec := ownedFixture(t)
+	f.setFile(testPath, driftedCompose)
+	f.statUIDs[testPath] = 1000
+
+	_, err := rec.Reconcile(context.Background(), testTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected a refusal for a foreign-owned destination")
+	}
+	if !strings.Contains(err.Error(), "not root-owned") {
+		t.Errorf("error = %v, want an ownership diagnostic", err)
+	}
+	if hasExactCall(f, "SetPerm:"+testPath+":0600") || hasExactCall(f, "WriteFile:"+testPath) {
+		t.Error("no mutation was allowed past the ownership refusal")
 	}
 }
 

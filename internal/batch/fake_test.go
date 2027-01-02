@@ -311,6 +311,21 @@ func (f *fakeBatchClient) ProtectFile(ctx context.Context, path string, appendEx
 	return truenas.JobHandle{ID: 1}, nil
 }
 
+// SetPerm reproduces the supported filesystem.setperm chmod: it records a
+// name distinct from the content put and honors dispatchErrs before touching
+// the file's mode.
+func (f *fakeBatchClient) SetPerm(ctx context.Context, path, mode string) (truenas.JobHandle, error) {
+	f.enter("filesystem.setperm "+path+" "+mode, true)
+	defer f.leave(true)
+	if f.mutationDelay > 0 {
+		time.Sleep(f.mutationDelay)
+	}
+	if _, ok := f.dispatchErrs[path]; ok {
+		return truenas.JobHandle{}, fmt.Errorf("dispatch failed for %s", path)
+	}
+	return truenas.JobHandle{ID: 1}, nil
+}
+
 func (f *fakeBatchClient) WriteFile(ctx context.Context, path string, r io.Reader) (truenas.JobHandle, error) {
 	f.enter("filesystem.put "+path, true)
 	defer f.leave(true)

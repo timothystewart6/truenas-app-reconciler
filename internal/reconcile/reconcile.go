@@ -43,6 +43,10 @@ type AppClient interface {
 	// appendExisting=true opens for append and never truncates existing
 	// content; false creates the file when absent.
 	ProtectFile(ctx context.Context, path string, appendExisting bool) (truenas.JobHandle, error)
+	// SetPerm tightens an existing destination's permissions through the
+	// supported filesystem.setperm API without touching its content. It is a
+	// job: the caller waits, then re-stats to confirm the mode landed.
+	SetPerm(ctx context.Context, path, mode string) (truenas.JobHandle, error)
 }
 
 // compile-time proof that the real client satisfies the interface.
@@ -741,8 +745,9 @@ func (r *Reconciler) writeVerified(ctx context.Context, path string, content []b
 // after the body is on disk (verified against TS-25.10.10; see
 // docs/contract.md), so a plain write can never be mode-atomic. An existing
 // destination is Stat-verified and, when its POSIX mode exposes bits beyond
-// the owner, pre-tightened with an empty-body protected write before any
-// content is uploaded. A missing destination gets its parent directory
+// the owner, pre-tightened with the dedicated filesystem.setperm chmod — a
+// pre-write permission change that never touches content — before any
+// payload is uploaded. A missing destination gets its parent directory
 // pre-created at 0700 and an empty-body protected file pre-created, so the
 // only window in which the path can be world-readable carries no secret
 // bytes. Every fail-closed check aborts before content leaves the process.
@@ -760,7 +765,11 @@ func (r *Reconciler) protectDestination(ctx context.Context, path string) error 
 	if st.Mode&0o077 == 0 {
 		return nil
 	}
-	job, err := r.client.ProtectFile(ctx, path, true)
+	// Tighten with the dedicated pre-write chmod: filesystem.setperm never
+	// touches content, so the existing bytes stay intact while the mode is
+	// applied BEFORE any payload is uploaded. stripacl is never requested, so
+	// a non-trivial ACL fails the call closed.
+	job, err := r.client.SetPerm(ctx, path, "0600")
 	if err != nil {
 		return fmt.Errorf("reconcile: protect destination %q: %w", path, err)
 	}
@@ -810,8 +819,11 @@ func (r *Reconciler) protectMissingDestination(ctx context.Context, destPath str
 
 // checkDestStat rejects destinations the protection policy cannot trust:
 // anything that is not a regular file, any path whose realpath differs from
-// the requested path (symlink indirection), and any entry carrying an NFSv4
-// ACL, where POSIX mode alone is not a reliable boundary.
+// the requested path (symlink indirection), any entry not owned by root
+// (TrueNAS middleware file operations run as root, so a foreign owner means
+// the ownership evidence contradicts the expected write path), and any entry
+// carrying an extended ACL, where POSIX mode alone is not a reliable boundary
+// and no ACL-stripping is ever requested.
 func checkDestStat(path string, st *truenas.FileStat) error {
 	if st.Type != "FILE" {
 		return fmt.Errorf("reconcile: destination %q is not a regular file; refusing to write", path)
@@ -819,8 +831,11 @@ func checkDestStat(path string, st *truenas.FileStat) error {
 	if st.Realpath != path {
 		return fmt.Errorf("reconcile: destination %q resolves elsewhere (symlink indirection); refusing to write", path)
 	}
+	if st.UID != 0 {
+		return fmt.Errorf("reconcile: destination %q is not root-owned (uid %d); refusing to rely on foreign ownership", path, st.UID)
+	}
 	if st.ACL {
-		return fmt.Errorf("reconcile: destination %q carries an NFSv4 ACL; refusing to rely on POSIX mode alone", path)
+		return fmt.Errorf("reconcile: destination %q carries an extended ACL; refusing to rely on POSIX mode alone", path)
 	}
 	return nil
 }

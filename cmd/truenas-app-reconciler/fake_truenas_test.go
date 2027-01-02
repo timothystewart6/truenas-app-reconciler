@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,8 @@ type fakeMiddleware struct {
 	puts []putRecord
 	// mkdirRequests records each filesystem.mkdir request in order.
 	mkdirRequests []mkdirRequest
+	// permChanges records each filesystem.setperm request in order.
+	permChanges []permChange
 	// fileModes tracks POSIX permission bits per stored file; paths without
 	// an entry report 0600, mirroring seeded protected files. setFileMode
 	// installs an exposed mode for drift scenarios.
@@ -65,6 +68,12 @@ type putRecord struct {
 
 // mkdirRequest is one recorded filesystem.mkdir request.
 type mkdirRequest struct {
+	path string
+	mode string
+}
+
+// permChange is one recorded filesystem.setperm request.
+type permChange struct {
 	path string
 	mode string
 }
@@ -153,6 +162,13 @@ func (f *fakeMiddleware) putRecords() []putRecord {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]putRecord(nil), f.puts...)
+}
+
+// permChangesSeen returns a copy of the recorded filesystem.setperm requests.
+func (f *fakeMiddleware) permChangesSeen() []permChange {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]permChange(nil), f.permChanges...)
 }
 
 // mkdirRequestsSeen returns a copy of the recorded filesystem.mkdir requests.
@@ -393,7 +409,23 @@ func (f *fakeMiddleware) dispatch(req *rpcRequest) *rpcResponse {
 		if !hasMode {
 			mode = 0o600
 		}
-		return ok(map[string]any{"type": "FILE", "mode": mode, "realpath": path, "acl": false})
+		return ok(map[string]any{"type": "FILE", "mode": mode, "uid": 0, "realpath": path, "acl": false})
+	case "filesystem.setperm":
+		var args []map[string]any
+		if err := json.Unmarshal(req.Params, &args); err == nil && len(args) > 0 {
+			if p, ok := args[0]["path"].(string); ok {
+				modeStr, _ := args[0]["mode"].(string)
+				f.mu.Lock()
+				f.permChanges = append(f.permChanges, permChange{path: p, mode: modeStr})
+				f.mu.Unlock()
+				if parsed, err := strconv.ParseInt(modeStr, 8, 32); err == nil {
+					f.mu.Lock()
+					f.fileModes[p] = uint32(parsed)
+					f.mu.Unlock()
+				}
+			}
+		}
+		return ok(f.addJob("SUCCESS", ""))
 	case "filesystem.mkdir":
 		var args []map[string]any
 		if err := json.Unmarshal(req.Params, &args); err == nil && len(args) > 0 {

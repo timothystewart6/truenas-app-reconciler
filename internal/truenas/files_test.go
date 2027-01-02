@@ -110,6 +110,89 @@ func TestProtectFileEmptyBodyWithAppendAndCreate(t *testing.T) {
 	}
 }
 
+func TestSetPermParamsAndJobHandle(t *testing.T) {
+	srv := newMockServer(t)
+	var paramsSeen any
+	srv.dispatchFn = func(req *rpcRequest) (*rpcResponse, bool) {
+		if req.Method != "filesystem.setperm" {
+			return srv.dispatch(req)
+		}
+		paramsSeen = req.Params
+		return success(req.ID, json.RawMessage("42")), true
+	}
+	c, err := New(Config{
+		BaseURL:  srv.URL,
+		App:      Identity{APIKey: "k", Username: "u"},
+		Transfer: Identity{APIKey: "k", Username: "u"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	const path = "/mnt/apps/test/compose.yaml"
+	h, err := c.SetPerm(context.Background(), path, "0600")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.ID != 42 {
+		t.Errorf("job id = %d, want 42", h.ID)
+	}
+	raw, _ := json.Marshal(paramsSeen)
+	var args []map[string]any
+	if err := json.Unmarshal(raw, &args); err != nil || len(args) != 1 {
+		t.Fatalf("setperm params = %s, want a single arguments object", raw)
+	}
+	if args[0]["path"] != path {
+		t.Errorf("path = %v, want %q", args[0]["path"], path)
+	}
+	if args[0]["mode"] != "0600" {
+		t.Errorf("mode = %v, want string \"0600\"", args[0]["mode"])
+	}
+	opts, _ := args[0]["options"].(map[string]any)
+	if opts == nil {
+		t.Fatalf("options missing in %v", args[0])
+	}
+	if opts["recursive"] != false {
+		t.Errorf("recursive = %v, want false", opts["recursive"])
+	}
+	if opts["stripacl"] != false {
+		t.Errorf("stripacl = %v, want false", opts["stripacl"])
+	}
+	for _, key := range []string{"uid", "gid", "user", "group"} {
+		if v, present := args[0][key]; present && v != nil {
+			t.Errorf("%s = %v, must stay unset so ownership never changes", key, v)
+		}
+	}
+}
+
+func TestSetPermPropagatesErrors(t *testing.T) {
+	srv := newMockServer(t)
+	srv.dispatchFn = func(req *rpcRequest) (*rpcResponse, bool) {
+		if req.Method != "filesystem.setperm" {
+			return srv.dispatch(req)
+		}
+		return errorResp(req.ID, &rpcError{
+			Code: errCodeTrueNASCall, Message: "Non-trivial ACL present",
+			Data: json.RawMessage(`{"errname":"EINVAL"}`),
+		}), true
+	}
+	c, err := New(Config{
+		BaseURL:  srv.URL,
+		App:      Identity{APIKey: "k", Username: "u"},
+		Transfer: Identity{APIKey: "k", Username: "u"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	_, err = c.SetPerm(context.Background(), "/mnt/apps/test/compose.yaml", "0600")
+	if err == nil {
+		t.Fatal("expected the setperm failure to propagate")
+	}
+}
+
 func TestStatMapsENOENTScoped(t *testing.T) {
 	srv := newMockServer(t)
 	var seen []string
