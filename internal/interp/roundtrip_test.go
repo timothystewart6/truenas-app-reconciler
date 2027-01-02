@@ -96,6 +96,16 @@ var roundTripCorpus = []struct {
 	{"v: ${A}\r\n", map[string]string{"A": "1"}},
 	{"kéy: ${A}\n", map[string]string{"A": "1"}},
 	{"a: ${A}\nb: ${B}\nc: ${A}\n", map[string]string{"A": "1", "B": "2"}},
+	{"v: ${VAL}\n", map[string]string{"VAL": "a\u0085b"}},
+	{"v: \"${VAL}\"\n", map[string]string{"VAL": "a\u0085b"}},
+	{"v: ${VAL}\n", map[string]string{"VAL": "a\u2028b"}},
+	{"v: ${VAL}\n", map[string]string{"VAL": "a\u2029b"}},
+	{"v: ${VAL}\n", map[string]string{"VAL": "a\x7fb"}},
+	{"v: ${VAL}\n", map[string]string{"VAL": "a\u0080b\u009fc"}},
+	{"command: [echo, $ARGS]\n", map[string]string{"ARGS": "a,b"}},
+	{"env: [$A]\n", map[string]string{"A": "a: b"}},
+	{"env: [$A]\n", map[string]string{"A": "[x]"}},
+	{"env: [$A, b]\n", map[string]string{"A": "x,y"}},
 	{"v: nginx:alpine\n", nil},
 }
 

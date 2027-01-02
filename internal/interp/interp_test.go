@@ -3,6 +3,8 @@ package interp
 import (
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // renderOne is the common case: one document, one env, no reserved names.
@@ -542,6 +544,99 @@ func TestEscapeDollars(t *testing.T) {
 	for _, tc := range cases {
 		if got := EscapeDollars(tc.in); got != tc.want {
 			t.Errorf("EscapeDollars(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestRenderFlowCollectionShape covers the flow-context quoting guard: a
+// resolved value carrying flow indicators stays exactly one list element with
+// its exact bytes after the target re-parses the stored document, instead of
+// splitting the value or changing the collection shape.
+func TestRenderFlowCollectionShape(t *testing.T) {
+	cases := []struct {
+		doc  string
+		env  map[string]string
+		key  string
+		want []string
+	}{
+		{"command: [echo, $ARGS]\n", map[string]string{"ARGS": "a,b"}, "command", []string{"echo", "a,b"}},
+		{"env: [$A]\n", map[string]string{"A": "a: b"}, "env", []string{"a: b"}},
+		{"env: [$A]\n", map[string]string{"A": "[x]"}, "env", []string{"[x]"}},
+		{"env: [$A, b]\n", map[string]string{"A": "x,y"}, "env", []string{"x,y", "b"}},
+	}
+	for _, tc := range cases {
+		res := renderOne(t, tc.doc, tc.env)
+		var parsed map[string]any
+		if err := yaml.Unmarshal(res.Rendered, &parsed); err != nil {
+			t.Fatalf("Render(%q) = %q, re-parse failed: %v", tc.doc, res.Rendered, err)
+		}
+		seq, ok := parsed[tc.key].([]any)
+		if !ok {
+			t.Fatalf("Render(%q) = %q, want a flow sequence at %q", tc.doc, res.Rendered, tc.key)
+		}
+		if len(seq) != len(tc.want) {
+			t.Fatalf("Render(%q) = %q, want %d elements, got %d", tc.doc, res.Rendered, len(tc.want), len(seq))
+		}
+		for i, want := range tc.want {
+			got, ok := seq[i].(string)
+			if !ok || got != want {
+				t.Errorf("Render(%q) element %d = %v, want %q", tc.doc, i, seq[i], want)
+			}
+		}
+	}
+}
+
+// TestRenderUnsafeScalarsEscapedNotRaw covers the line-separator and C1/DEL
+// corruption class: a resolved value carrying those bytes is stored in its
+// escaped form, never raw, so the target re-parse recovers the exact value
+// instead of folding or dropping it. The rendered output stays pure ASCII
+// because every unsafe byte has an escape form.
+func TestRenderUnsafeScalarsEscapedNotRaw(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+	}{
+		{"NEL", "a\u0085b"},
+		{"LS", "a\u2028b"},
+		{"PS", "a\u2029b"},
+		{"DEL", "a\x7fb"},
+		{"C1", "a\u0080b\u009fc"},
+	}
+	for _, tc := range cases {
+		for _, doc := range []string{"v: ${VAL}\n", "v: \"${VAL}\"\n"} {
+			res := renderOne(t, doc, map[string]string{"VAL": tc.val})
+			for _, b := range res.Rendered {
+				if b >= 0x7f {
+					t.Errorf("Render(%s) = %q, want no raw control or high bytes", tc.name, res.Rendered)
+					break
+				}
+			}
+			var parsed struct {
+				V string `yaml:"v"`
+			}
+			if err := yaml.Unmarshal(res.Rendered, &parsed); err != nil {
+				t.Fatalf("Render(%s) = %q, re-parse failed: %v", tc.name, res.Rendered, err)
+			}
+			if parsed.V != tc.val {
+				t.Errorf("Render(%s) round-trips to %q, want %q", tc.name, parsed.V, tc.val)
+			}
+		}
+	}
+}
+
+// TestRenderInvalidUTF8FailsClosed covers the unsupported scope boundary: bytes
+// that are not valid UTF-8 have no YAML string representation, so the render
+// refuses with a sanitized error naming only the line, and the value is never
+// echoed.
+func TestRenderInvalidUTF8FailsClosed(t *testing.T) {
+	bad := "a\xffb"
+	for _, doc := range []string{"v: ${VAL}\n", "v: \"${VAL}\"\n"} {
+		msg := renderErr(t, doc, map[string]string{"VAL": bad}, nil)
+		if !strings.Contains(msg, "line 1") {
+			t.Errorf("Render(%q) error = %q, want the line named", doc, msg)
+		}
+		if strings.Contains(msg, bad) {
+			t.Errorf("Render(%q) error = %q, want the invalid value not echoed", doc, msg)
 		}
 	}
 }

@@ -230,6 +230,17 @@ func TestRunBatchSecretRotationTouchesOnlyOwningApp(t *testing.T) {
 	if after, _ := f.getFile(batchDest("plex")); string(after) != string(plexBytes) {
 		t.Error("sibling compose file changed during a secret rotation")
 	}
+
+	// The durable apply record must never carry a secret value: the sidecar
+	// holds only the rendered-bytes digest and the pending flag, so a rotation
+	// leaves no secret in persistent state.
+	state, ok := f.getFile(batchDest("kometa") + ".reconciler-state")
+	if !ok {
+		t.Fatalf("kometa apply record missing after the rotation run")
+	}
+	if strings.Contains(string(state), "token-two") || strings.Contains(string(state), "token-one") {
+		t.Errorf("apply record = %q, want no secret value in durable state", string(state))
+	}
 	if len(f.callsFor("app.redeploy")) != redeployAfterFirst+1 {
 		t.Errorf("redeploy calls = %d, want exactly one more; log: %v", len(f.callsFor("app.redeploy")), f.callLog())
 	}

@@ -15,12 +15,17 @@
 //
 // Rendering is YAML-aware at the serialization boundary. Each resolved value
 // is escaped so the target's Compose re-parse is an exact identity (every
-// dollar sign inside a rendered value is doubled), then re-serialized in the
-// value's own YAML style: double- and single-quoted scalars are re-encoded
-// canonically, and a plain scalar stays plain only when the escaped value
-// round-trips exactly as a YAML string, otherwise the value is rewritten
-// double-quoted. An empty resolution renders as "" rather than a null, so a
-// container sees a present-but-empty variable the way Compose reports it.
+// dollar sign inside a rendered value is doubled), then re-serialized with
+// this package's pinned YAML library and re-parsed before storage so the
+// stored token recovers the exact string. Double- and single-quoted scalars
+// are re-encoded canonically in their own style, a single-quoted value keeps
+// that style only when it yields a single-line token that round-trips
+// exactly, and a plain scalar stays plain only when the identity holds
+// outside a flow collection, where a value is always quoted so its bytes
+// cannot split or reshape the collection. A value the representation cannot
+// carry, such as invalid UTF-8, fails closed. An empty resolution renders as
+// "" rather than a null, so a container sees a present-but-empty variable
+// the way Compose reports it.
 //
 // Errors and warnings name variables and line numbers only. They never carry
 // resolved values, engine reason text, or document bytes. Reserved variables,
@@ -36,7 +41,6 @@ import (
 	"io"
 	"sort"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/compose-spec/compose-go/v2/template"
@@ -93,7 +97,8 @@ func Render(doc []byte, env map[string]string, reserved map[string]bool) (Result
 	if reserved == nil {
 		reserved = map[string]bool{}
 	}
-	discardEngineLogs()
+	restoreLogs := silenceEngineLogs()
+	defer restoreLogs()
 
 	var root yaml.Node
 	if err := yaml.Unmarshal(doc, &root); err != nil {
@@ -167,18 +172,21 @@ func EscapeDollars(s string) string {
 	return out.String()
 }
 
-// discardEngineLogs silences the interpolation engine's own logrus warning
-// channel once. The engine logs unset-variable warnings for references inside
-// default, alternative, and required words through logrus regardless of the
-// WithoutLogging option, in its own unstructured format. This renderer
-// collects the same warnings from its scan and reports them in its own format,
-// so the engine channel is discarded.
-var discardEngineLogsOnce sync.Once
-
-func discardEngineLogs() {
-	discardEngineLogsOnce.Do(func() {
-		logrus.SetOutput(io.Discard)
-	})
+// silenceEngineLogs redirects the interpolation engine's logrus channel to
+// discard for the duration of one Render and restores the previous output
+// afterward, returning the restore function. The engine logs unset-variable
+// warnings for references inside default, alternative, and required words
+// through the process-wide logrus standard logger regardless of the
+// WithoutLogging option, in its own unstructured format. This renderer collects
+// the same warnings from its scan and reports them in its own format, so the
+// engine channel is silenced while rendering. compose-go hardcodes the standard
+// logger, so the channel cannot be scoped to a private logger; Render is only
+// ever called sequentially, so the transient redirect never overlaps another
+// logrus user and later logging keeps working.
+func silenceEngineLogs() func() {
+	previous := logrus.StandardLogger().Out
+	logrus.SetOutput(io.Discard)
+	return func() { logrus.SetOutput(previous) }
 }
 
 // walk visits every node that can carry an interpolated value. Mapping values
@@ -239,7 +247,13 @@ func (r *renderer) renderScalar(n *yaml.Node, indentLine int, flow bool) error {
 		return interpolationError(err, r.reasons, line)
 	}
 	escaped := EscapeDollars(rendered)
-	repl := encodeScalar(n.Style, escaped)
+	repl, serErr := encodeScalar(n.Style, escaped, flow)
+	if serErr != nil {
+		// The emitter error is deliberately not quoted: it can carry document
+		// context. An unserializable value fails closed before any bytes are
+		// stored, naming only the line.
+		return fmt.Errorf("line %d: rendered value cannot be serialized as YAML; refusing to store unverifiable bytes", line)
+	}
 	start, end, err := r.valueSpan(n, indentLine, flow)
 	if err != nil {
 		return err
@@ -427,66 +441,76 @@ func splitBraced(content string) (name, op, word string, ok bool) {
 }
 
 // encodeScalar re-serializes one escaped rendered value in its node's YAML
-// style. Quoted scalars are re-encoded canonically; a plain scalar stays plain
-// only when the escaped value round-trips exactly as a YAML string.
-func encodeScalar(style yaml.Style, escaped string) string {
-	switch {
-	case style&yaml.DoubleQuotedStyle != 0:
-		return encodeDoubleQuoted(escaped)
-	case style&yaml.SingleQuotedStyle != 0:
-		if sq, ok := encodeSingleQuoted(escaped); ok {
-			return sq
-		}
-		return encodeDoubleQuoted(escaped)
-	default:
-		if plainSafe(escaped) {
-			return escaped
-		}
-		return encodeDoubleQuoted(escaped)
+// style. A plain scalar stays plain only when the escaped value round-trips
+// exactly as a YAML string and the value is not inside a flow collection, where
+// a plain scalar is ambiguous at a comma, bracket, or brace and a value such as
+// "a,b" would be split into separate list elements on the target's re-parse.
+// Quoted scalars are re-encoded through yaml.v3's own emitter, the same library
+// the target parser uses, so every escape is exactly what the target reads back,
+// including line separators and C1 controls that a hand-rolled escaper would
+// emit raw and the target would fold or reject. A single-quoted value is kept
+// single-quoted only when that style yields a single-line token that round-trips
+// exactly; otherwise the value is rendered double-quoted, which represents every
+// string on one line. A value the emitter cannot serialize, such as invalid
+// UTF-8, is reported so the caller fails closed before any bytes are stored.
+func encodeScalar(style yaml.Style, escaped string, flow bool) (string, error) {
+	if !flow && style&(yaml.DoubleQuotedStyle|yaml.SingleQuotedStyle) == 0 && plainSafe(escaped) {
+		return escaped, nil
 	}
+	if style&yaml.SingleQuotedStyle != 0 {
+		if token, err := emitScalar(escaped, yaml.SingleQuotedStyle); err == nil &&
+			!strings.Contains(token, "\n") && scalarRoundTrips(escaped, token) {
+			return token, nil
+		}
+	}
+	token, err := emitScalar(escaped, yaml.DoubleQuotedStyle)
+	if err != nil {
+		return "", err
+	}
+	if !scalarRoundTrips(escaped, token) {
+		return "", fmt.Errorf("rendered value did not round-trip")
+	}
+	return token, nil
 }
 
-// encodeDoubleQuoted renders s as a double-quoted scalar with canonical
-// escapes, preserving every byte exactly, including newlines and control
-// characters.
-func encodeDoubleQuoted(s string) string {
-	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte('"')
-	for i := 0; i < len(s); i++ {
-		switch c := s[i]; c {
-		case '\\':
-			b.WriteString(`\\`)
-		case '"':
-			b.WriteString(`\"`)
-		case '\t':
-			b.WriteString(`\t`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		default:
-			if c < 0x20 {
-				fmt.Fprintf(&b, `\x%02x`, c)
-				continue
-			}
-			b.WriteByte(c)
-		}
+// emitScalar serializes s as one YAML scalar token in the given style using
+// yaml.v3's own emitter, so the escaping matches the target parser exactly. The
+// double-quoted style always yields a single-line token; the single-quoted style
+// may span lines for a value carrying line breaks, which encodeScalar rejects
+// for splicing and re-renders double-quoted.
+func emitScalar(s string, style yaml.Style) (string, error) {
+	node := yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: s, Style: style}
+	doc := yaml.Node{Kind: yaml.DocumentNode}
+	doc.Content = []*yaml.Node{&node}
+	var buf strings.Builder
+	enc := yaml.NewEncoder(&buf)
+	if err := enc.Encode(&doc); err != nil {
+		return "", err
 	}
-	b.WriteByte('"')
-	return b.String()
+	if err := enc.Close(); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(buf.String()), nil
 }
 
-// encodeSingleQuoted renders s as a single-quoted scalar when s contains no
-// character the style cannot represent (single quotes are doubled). It reports
-// false for values needing escapes, which the caller renders double-quoted.
-func encodeSingleQuoted(s string) (string, bool) {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 {
-			return "", false
-		}
+// scalarRoundTrips reports whether the serialized token re-parses to exactly s
+// as a string scalar under the same YAML parser Compose uses on the target. This
+// is the per-scalar identity assertion: a character the target would fold,
+// reject, or mistype fails here instead of silently corrupting the stored file.
+func scalarRoundTrips(s, token string) bool {
+	var n yaml.Node
+	if err := yaml.Unmarshal([]byte("probe: "+token), &n); err != nil {
+		return false
 	}
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'", true
+	if n.Kind != yaml.DocumentNode || len(n.Content) != 1 {
+		return false
+	}
+	m := n.Content[0]
+	if m.Kind != yaml.MappingNode || len(m.Content) != 2 {
+		return false
+	}
+	v := m.Content[1]
+	return v.Kind == yaml.ScalarNode && v.Tag == "!!str" && v.Value == s
 }
 
 // plainSafe reports whether the escaped value can stay a plain scalar: it must
