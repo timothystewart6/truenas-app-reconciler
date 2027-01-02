@@ -817,26 +817,40 @@ func (r *Reconciler) protectDestination(ctx context.Context, path string) error 
 	if st.Mode&0o077 == 0 {
 		return nil
 	}
-	// Tighten with the dedicated pre-write chmod: filesystem.setperm never
-	// touches content, so the existing bytes stay intact while the mode is
-	// applied BEFORE any payload is uploaded. stripacl is never requested, so
-	// a non-trivial ACL fails the call closed.
-	job, err := r.client.SetPerm(ctx, path, "0600")
+	// The trusted-parent gate above must hold for the setperm as well as the
+	// upload: the mode change is a secret-capable mutation too.
+	if err := r.tightenToPrivate(ctx, path, "destination"); err != nil {
+		return err
+	}
+	return nil
+}
+
+// tightenToPrivate applies the owner-only POSIX mode to an existing
+// secret-capable destination through the dedicated filesystem.setperm chmod,
+// which never touches content, and Stat-verifies the landed mode so a chmod
+// that did not land fails the pass instead of reporting success. stripacl is
+// never requested, so a non-trivial ACL fails the call closed. noun selects
+// the caller's diagnostic wording ("destination" or "converged destination").
+// Every caller must have passed the trusted-parent gate first: the
+// setperm-before-content argument only holds while no non-root process can
+// interpose with the directory the destination lives in.
+func (r *Reconciler) tightenToPrivate(ctx context.Context, destPath, noun string) error {
+	job, err := r.client.SetPerm(ctx, destPath, "0600")
 	if err != nil {
-		return fmt.Errorf("reconcile: protect destination %q: %w", path, err)
+		return fmt.Errorf("reconcile: protect %s %q: %w", noun, destPath, err)
 	}
 	if err := r.client.WaitJob(ctx, job); err != nil {
-		return fmt.Errorf("reconcile: protect destination %q: %w", path, err)
+		return fmt.Errorf("reconcile: protect %s %q: %w", noun, destPath, err)
 	}
-	st, err = r.client.Stat(ctx, path)
+	st, err := r.client.Stat(ctx, destPath)
 	if err != nil {
-		return fmt.Errorf("reconcile: stat destination %q after protect: %w", path, err)
+		return fmt.Errorf("reconcile: stat %s %q after protect: %w", noun, destPath, err)
 	}
-	if err := checkDestStat(path, st); err != nil {
+	if err := checkDestStat(destPath, st); err != nil {
 		return err
 	}
 	if st.Mode&0o077 != 0 {
-		return fmt.Errorf("reconcile: destination %q did not converge to a protected mode; refusing to upload content", path)
+		return fmt.Errorf("reconcile: %s %q did not converge to a protected mode", noun, destPath)
 	}
 	return nil
 }
@@ -896,11 +910,12 @@ func checkDestStat(path string, st *truenas.FileStat) error {
 }
 
 // checkParent Stats the destination's parent directory and applies the
-// trusted-parent gate before any secret-capable mutation. Both protection
-// branches rely on the parent: the empty pre-create keeps the middleware's
+// trusted-parent gate before any secret-capable mutation. Every protection
+// branch relies on the parent: the empty pre-create keeps the middleware's
 // new-file window free of secret bytes only while no non-root process can
-// reach into the directory, and the setperm-before-upload argument only
-// holds while the parent cannot interpose. A parent that is not a directory,
+// reach into the directory, and both setperm tightening paths (pre-write and
+// converged-pass) only hold while the parent cannot interpose with the
+// metadata change. A parent that is not a directory,
 // resolves by realpath elsewhere (a symlinked parent, which the file-level
 // realpath check cannot see because middleware stat reports the requested
 // absolute path for regular files), is not root-owned, carries an extended
@@ -1005,10 +1020,11 @@ func (r *Reconciler) protectConvergedFiles(ctx context.Context, target Target, d
 
 // protectEqualFile verifies one content-converged secret-capable destination
 // is still protected, tightening it with setperm when its mode exposes bits
-// beyond the owner. It returns whether a tightening was performed. Any stat
-// failure is unknown state and fails closed, including a path that vanished
-// after its content was just observed to match: a concurrent change is not
-// evidence of anything.
+// beyond the owner, after the same trusted-parent gate every other
+// secret-capable mutation passes. It returns whether a tightening was
+// performed. Any stat failure is unknown state and fails closed, including a
+// path that vanished after its content was just observed to match: a
+// concurrent change is not evidence of anything.
 func (r *Reconciler) protectEqualFile(ctx context.Context, destPath string) (bool, error) {
 	st, err := r.client.Stat(ctx, destPath)
 	if err != nil {
@@ -1020,22 +1036,13 @@ func (r *Reconciler) protectEqualFile(ctx context.Context, destPath string) (boo
 	if st.Mode&0o077 == 0 {
 		return false, nil
 	}
-	job, err := r.client.SetPerm(ctx, destPath, "0600")
-	if err != nil {
-		return false, fmt.Errorf("reconcile: protect converged destination %q: %w", destPath, err)
-	}
-	if err := r.client.WaitJob(ctx, job); err != nil {
-		return false, fmt.Errorf("reconcile: protect converged destination %q: %w", destPath, err)
-	}
-	st, err = r.client.Stat(ctx, destPath)
-	if err != nil {
-		return false, fmt.Errorf("reconcile: stat converged destination %q after protect: %w", destPath, err)
-	}
-	if err := checkDestStat(destPath, st); err != nil {
+	// The tightening setperm is a secret-capable mutation and passes the same
+	// trusted-parent gate as every other one before it runs.
+	if err := r.checkParent(ctx, destPath); err != nil {
 		return false, err
 	}
-	if st.Mode&0o077 != 0 {
-		return false, fmt.Errorf("reconcile: converged destination %q did not converge to a protected mode", destPath)
+	if err := r.tightenToPrivate(ctx, destPath, "converged destination"); err != nil {
+		return false, err
 	}
 	return true, nil
 }

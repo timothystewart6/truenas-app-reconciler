@@ -157,8 +157,8 @@ func TestReconcileProtectChmodFailureRefusesWrite(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected a refusal when the protected mode did not land")
 	}
-	if !strings.Contains(err.Error(), "refusing to upload content") {
-		t.Errorf("error = %v, want a refuse-to-upload diagnostic", err)
+	if !strings.Contains(err.Error(), "did not converge to a protected mode") {
+		t.Errorf("error = %v, want a mode-convergence refusal before upload", err)
 	}
 	if hasExactCall(f, "WriteFile:"+testPath) {
 		t.Error("content was uploaded despite the failed protection")
@@ -482,6 +482,40 @@ func TestReconcileEqualContentForeignOwnedRefuses(t *testing.T) {
 	}
 	if hasExactCall(f, "SetPerm:"+testPath+":0600") {
 		t.Error("no mutation was allowed past the ownership refusal")
+	}
+}
+
+// TestReconcileEqualContentUnsafeParentRefusesTightening covers the
+// trusted-parent gate on the converged pass: a content-equal secret-capable
+// destination that was exposed out-of-band sits under an untrusted parent
+// directory, so the pass refuses before the setperm tightening, with no
+// content write, no lifecycle action, and the mode untouched.
+func TestReconcileEqualContentUnsafeParentRefusesTightening(t *testing.T) {
+	f, rec := ownedFixture(t)
+	seedAppliedMarker(t, f)
+	f.setFileMode(testPath, 0o644)
+	f.dirModes[path.Dir(testPath)] = 0o775
+
+	_, err := rec.Reconcile(context.Background(), secretTarget(), testCompose)
+	if err == nil {
+		t.Fatal("expected a refusal for an untrusted parent under a converged destination")
+	}
+	if !strings.Contains(err.Error(), "parent directory") || !strings.Contains(err.Error(), "group- or other-writable") {
+		t.Errorf("error = %v, want a writable-parent diagnostic", err)
+	}
+	if hasExactCall(f, "SetPerm:"+testPath+":0600") {
+		t.Error("no mutation was allowed past the parent refusal")
+	}
+	for _, call := range []string{"WriteFile:" + testPath, "WriteFileOrdinary:" + testPath, "ProtectFile:" + testPath, "RedeployApp:" + testApp} {
+		if hasExactCall(f, call) {
+			t.Errorf("no mutation was allowed past the parent refusal: %s", call)
+		}
+	}
+	if got := fileMode(f, testPath); got != 0o644 {
+		t.Errorf("final mode = %o, want the untouched 0644", got)
+	}
+	if string(f.files[testPath]) != string(testCompose) {
+		t.Error("destination content changed despite the refusal")
 	}
 }
 

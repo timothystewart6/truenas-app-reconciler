@@ -417,21 +417,37 @@ is built on source-verified TS-25.10.10 middleware behavior:
 Trusted-parent gate: every secret-capable mutation Stats the parent
 directory first and refuses it unless it is a real DIRECTORY that resolves by
 realpath to itself, is root-owned, carries no extended ACL, and is not
-group- or other-writable, both before tightening an existing destination and
-after creating a missing one. A symlinked, foreign-owned, ACL-bearing, or
+group- or other-writable. The gate covers all three mutation sites: before
+tightening an existing destination, after creating a missing one, and before
+the equal-content pass's setperm tightening of an already-converged
+destination, because the chmod is a metadata mutation with the same
+interpose argument. A symlinked, foreign-owned, ACL-bearing, or
 group-writable parent fails the flow closed before any content leaves the
-process, so no non-root process can swap or write the destination during the
-put window. The gate bounds but does not close the stat-to-put race: the
-residual TOCTOU lies inside the root trust boundary, where a compromised root
-process could still interpose and no public API can make put itself
-mode-atomic.
+process or any permission change lands, so no non-root process can swap or
+write the destination during the put window. The gate bounds but does not
+close the stat-to-put race: the residual TOCTOU lies inside the root trust
+boundary, where a compromised root process could still interpose and no
+public API can make put itself mode-atomic.
+
+Trusted-ancestor prerequisite: the runtime gate checks the immediate parent
+only. The full prerequisite for the argument above is that EVERY ancestor
+directory of a secret-capable destination, up to the pool mount root, is
+root-owned and not group- or other-writable, because a non-root-writable
+ancestor would let a member of that group rename or replace the trusted
+parent itself and defeat the gate. Verifying the real app path ancestry is
+an adoption preflight: before an app is enrolled under the reconciler, a
+read-only stat sweep over each destination's ancestor chain must confirm the
+prerequisite for every enrolled path. The runtime cannot prove ancestry per
+write, and this repository's synthetic tests do not stand in for that host
+check.
 
 Equal-content protection pass: drift detection is content-only, so a mode
 changed out-of-band on a converged destination is invisible to it. Every run
 therefore Stats each secret-capable content-converged file once and tightens
-an exposed one through `filesystem.setperm` (recorded as a `protect` action:
-no content write, no lifecycle action), failing closed on any missing
-evidence, refusal, or mode that does not land. A file already protected costs
+an exposed one through `filesystem.setperm` after the same trusted-parent
+gate (recorded as a `protect` action: no content write, no lifecycle
+action), failing closed on any missing evidence, refusal, or mode that does
+not land. A file already protected costs
 one Stat and records nothing, so a converged target stays a zero-write no-op
 and a stable follow-up records no action.
 
